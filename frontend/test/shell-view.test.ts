@@ -215,6 +215,34 @@ describe("sz-appliance-view", () => {
     expect(control.pending).toBe(false);
   });
 
+  it("shows no error from a call that a later one replaced", async () => {
+    fake.sections = [{ id: "options", title: "Options", controls: [toggle("heated_dry_on", "Extra dry")] }];
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    const callService = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const view = await mount(hassWith({ callService: callService as unknown as HomeAssistant["callService"] }));
+    const control = shadow(view).querySelector("sz-toggle") as HTMLElement & { error: string | null };
+    const flip = async () => {
+      control.shadowRoot!.querySelector<HTMLButtonElement>("[role=switch]")!.click();
+      await settle(view);
+    };
+    await flip();
+    await flip();
+    first.reject({ message: "The appliance did not confirm the change." });
+    await settle(view);
+    expect(control.error).toBeNull();
+    second.resolve(undefined);
+    await settle(view);
+    expect(control.error).toBeNull();
+    // The latest call's own failure still shows.
+    const third = deferred<unknown>();
+    callService.mockReturnValueOnce(third.promise);
+    await flip();
+    third.reject({ message: "The appliance did not confirm the change." });
+    await settle(view);
+    expect(control.error).toBe("The appliance did not confirm the change.");
+  });
+
   it("opens more-info for a control's entity from its label, and for a reading's by its property key", async () => {
     const rinse: Control = { kind: "reading", id: "rinse_aid_low", label: "Rinse aid", value: "OK" };
     const model: Control = { kind: "reading", id: "model", label: "Model", value: "DW2450" };

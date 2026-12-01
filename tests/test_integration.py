@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -78,6 +79,7 @@ async def loaded(hass, tokens, request):
             "invalid": 0,
             "last_received": None,
         }
+        client.last_message_at = None
         client.watched = []
         client.open_channel = AsyncMock()
         client.appliance_faults = AsyncMock(return_value=[])
@@ -488,7 +490,7 @@ async def test_shared_connection_check_runs_while_the_connection_is_quiet(hass, 
     assert coordinator.push_stats["connection_checks"] == 1
     # A message shows the connection delivers, so the next check waits from it.
     freezer.tick(timedelta(minutes=2))
-    client.notification_stats["last_received"] = dt_util.utcnow().isoformat()
+    client.last_message_at = time.monotonic()
     freezer.tick(timedelta(seconds=61))
     await fire_time_changed(hass)
     assert client.open_channel.await_count == 1
@@ -806,6 +808,38 @@ async def test_refresh_action_joins_a_running_check(hass, loaded):
     await asyncio.gather(running, action)
     client.open_channel.assert_awaited_once()
     assert coordinator.push_stats["manual_checks"] == 1
+
+
+async def test_alert_during_a_check_is_checked_after_it(hass, freezer, loaded):
+    """The running check reopened the channel before the alert, so it doesn't cover it."""
+    entry, client, _, _, _ = loaded
+    coordinator = entry.runtime_data.coordinators["test-fridge"]
+    reopened = asyncio.Event()
+    release = asyncio.Event()
+
+    async def reopen(device_id):
+        reopened.set()
+        await release.wait()
+
+    client.open_channel.side_effect = reopen
+    running = hass.async_create_task(coordinator.async_check_now())
+    await reopened.wait()
+    freezer.tick(timedelta(seconds=1))
+    coordinator.async_receive_event(dt_util.utcnow(), 7, 101)
+    freezer.tick(timedelta(seconds=3))
+    async_fire_time_changed(hass)
+    await asyncio.sleep(0)
+    # Only the running check has reopened the channel.
+    client.open_channel.assert_awaited_once()
+    assert coordinator.push_stats["alert_checks"] == 0
+    client.open_channel.side_effect = None
+    release.set()
+    await running
+    freezer.tick(timedelta(seconds=3))
+    await fire_time_changed(hass)
+    assert client.open_channel.await_count == 2
+    assert coordinator.push_stats["manual_checks"] == 1
+    assert coordinator.push_stats["alert_checks"] == 1
 
 
 async def test_refresh_cut_short_by_unloading_is_an_error(hass, loaded):
@@ -1959,6 +1993,7 @@ async def test_a_full_live_update_service_at_startup_keeps_appliances_available(
         client.tokens = token_state(tokens)
         client.push_connected = False
         client.notification_stats = {"received": 0, "last_received": None}
+        client.last_message_at = None
         client.appliances = AsyncMock(return_value=[Appliance("test-fridge", "Kitchen", "F")])
         client.state = AsyncMock(
             return_value={"appliance_model": "ANOTHER-MODEL", "ref_set_temp": 38}
@@ -2037,6 +2072,24 @@ async def test_check_without_push_reads_status_instead_of_reopening(hass, loaded
     assert coordinator.push_stats["channel_reopens"] == 0
     assert coordinator.push_stats["silent_channels"] == 0
     client.renew_connection.assert_not_called()
+
+
+async def test_check_without_push_counts_nothing_against_push(hass, loaded):
+    """Push can't report what changed while it was down, before or after it reconnects."""
+    entry, client, updates, _, _ = loaded
+    coordinator = entry.runtime_data.coordinators["test-fridge"]
+    client.push_connected = False
+    client.state.return_value = {**client.state.return_value, "ref_door_ajar": True}
+    await coordinator.async_check_now()
+    assert hass.states.get("binary_sensor.kitchen_refrigerator_door").state == "on"
+    client.push_connected = True
+    # The snapshot when push is back: the door closed again meanwhile.
+    await updates.put(StateUpdate({**client.state.return_value, "ref_door_ajar": False}, full=True))
+    await hass.async_block_till_done()
+    assert hass.states.get("binary_sensor.kitchen_refrigerator_door").state == "off"
+    assert coordinator.push_stats["check_reads"] == 0
+    assert coordinator.push_stats["missed_updates"] == 0
+    assert coordinator.unpushed_changes == {}
 
 
 async def test_expired_login_starts_reauthentication(hass, loaded):

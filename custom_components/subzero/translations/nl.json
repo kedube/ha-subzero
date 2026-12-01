@@ -43,6 +43,7 @@
     },
     "abort": {
       "already_configured": "Dit account is al geconfigureerd. Open Configureren bij de bestaande Sub-Zero-vermelding om apparaten toe te voegen.",
+      "already_in_progress": "Dit account wordt al ingesteld. Rond die instelling eerst af of annuleer deze.",
       "all_configured": "Deze apparaten worden al beheerd door een andere Sub-Zero-vermelding.",
       "no_appliances": "Er zijn geen verbonden apparaten gevonden in dit account.",
       "wrong_account": "Meld je aan met het oorspronkelijke Sub-Zero-account.",

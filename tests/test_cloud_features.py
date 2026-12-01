@@ -203,6 +203,7 @@ async def appliances(hass, tokens, request, unit_system):
             "invalid": 0,
             "last_received": None,
         }
+        client.last_message_at = None
         client.last_messages = {}
         client.appliances = AsyncMock(
             return_value=[
@@ -1549,6 +1550,17 @@ def test_clock_zone_prefers_home_time_zone_when_offsets_match(hass):
         assert clock_zone(value) is None
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59", "9999-12-31T23:00:00-05:00"],
+)
+async def test_times_at_the_ends_of_the_calendar_are_no_time(hass, appliances, value):
+    """Such a time can't be shown in UTC, nor counted down from."""
+    await appliances.update("oven", {"kitchen_timer_active": True, "kitchen_timer_end_time": value})
+    assert hass.states.get("sensor.oven_kitchen_timer_1_end").state == "unknown"
+    assert hass.states.get("number.oven_kitchen_timer_1_duration").state == "unknown"
+
+
 async def test_appliance_without_a_status_keeps_its_device_details(hass, appliances):
     entry = appliances.entry
     registry = dr.async_get(hass)
@@ -1969,7 +1981,8 @@ async def test_climate_writes_convert_celsius_to_fahrenheit(hass, appliances):
         {"entity_id": "climate.oven_oven", "temperature": 200},
         blocking=True,
     )
-    appliances.client.set_property.assert_awaited_once_with("oven", "cav_set_temp", 392)
+    # 392 °F, sent in the oven's 5 °F steps.
+    appliances.client.set_property.assert_awaited_once_with("oven", "cav_set_temp", 390)
 
 
 @pytest.mark.parametrize("appliances", ["F", "C"], indirect=True)
@@ -2007,6 +2020,79 @@ async def test_temperature_readings_and_limits_follow_home_assistant_units(hass,
             blocking=True,
         )
     assert appliances.client.set_property.await_count == 1
+
+
+@pytest.mark.parametrize("unit_system", [METRIC_SYSTEM])
+@pytest.mark.parametrize(
+    ("entity", "key", "attribute", "shown", "fahrenheit"),
+    [
+        # 34–45 °F shows as 1.1–7.2 °C, which convert to 33.98 and 44.96 °F.
+        ("climate.fridge_refrigerator", "ref_set_temp", "min_temp", 1.1, 34),
+        ("climate.fridge_refrigerator", "ref_set_temp", "max_temp", 7.2, 45),
+        # Bake's 200–550 °F shows as 93.3–287.8 °C, which convert to 199.94 and 550.04 °F.
+        ("climate.oven_oven", "cav_set_temp", "min_temp", 93.3, 200),
+        ("climate.oven_oven", "cav_set_temp", "max_temp", 287.8, 550),
+    ],
+)
+async def test_celsius_climate_accepts_the_range_ends_it_shows(
+    hass, appliances, entity, key, attribute, shown, fahrenheit
+):
+    await appliances.update("oven", {"cav_unit_on": True})
+    assert hass.states.get(entity).attributes[attribute] == shown
+    await hass.services.async_call(
+        "climate", "set_temperature", {"entity_id": entity, "temperature": shown}, blocking=True
+    )
+    device = entity.split(".")[1].split("_")[0]
+    appliances.client.set_property.assert_awaited_once_with(device, key, fahrenheit)
+
+
+@pytest.mark.parametrize(
+    ("unit_system", "refrigerator", "oven"),
+    [(US_CUSTOMARY_SYSTEM, 1, 5), (METRIC_SYSTEM, 0.5, 2.5)],
+)
+async def test_climate_steps_reach_each_setpoint_the_appliance_takes(
+    hass, appliances, refrigerator, oven
+):
+    """In Celsius, a little under 1 °F and 5 °F, so each press moves one setpoint."""
+    assert hass.states.get("climate.fridge_refrigerator").attributes["target_temp_step"] == (
+        refrigerator
+    )
+    assert hass.states.get("climate.oven_oven").attributes["target_temp_step"] == oven
+
+
+@pytest.mark.parametrize(
+    ("unit_system", "temperature", "fahrenheit"),
+    [(US_CUSTOMARY_SYSTEM, 362, 360), (US_CUSTOMARY_SYSTEM, 353, 355), (METRIC_SYSTEM, 180, 355)],
+)
+async def test_oven_setpoints_are_sent_in_five_degree_steps(
+    hass, appliances, temperature, fahrenheit
+):
+    await appliances.update("oven", {"cav_unit_on": True})
+    await hass.services.async_call(
+        "climate",
+        "set_temperature",
+        {"entity_id": "climate.oven_oven", "temperature": temperature},
+        blocking=True,
+    )
+    appliances.client.set_property.assert_awaited_once_with("oven", "cav_set_temp", fahrenheit)
+
+
+@pytest.mark.parametrize(
+    ("unit_system", "step", "temperature", "fahrenheit"),
+    [(US_CUSTOMARY_SYSTEM, 5, 152, 150), (METRIC_SYSTEM, 2.5, 66, 150)],
+)
+async def test_probe_targets_are_sent_in_five_degree_steps(
+    hass, appliances, step, temperature, fahrenheit
+):
+    await appliances.update("oven", {"cav_unit_on": True, "cav_probe_on": True})
+    probe = hass.states.get("number.oven_probe_target_temperature")
+    assert probe.attributes["step"] == step
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": probe.entity_id, "value": temperature}, blocking=True
+    )
+    appliances.client.set_property.assert_awaited_once_with(
+        "oven", "cav_probe_set_temp", fahrenheit
+    )
 
 
 async def test_diagnostics_show_recent_requests_and_rate_limits(hass, appliances):

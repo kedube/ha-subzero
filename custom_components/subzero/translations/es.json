@@ -43,6 +43,7 @@
     },
     "abort": {
       "already_configured": "Esta cuenta ya está configurada. Abre Configurar en su entrada de Sub-Zero existente para añadir electrodomésticos.",
+      "already_in_progress": "Esta cuenta ya se está configurando. Termina o cancela esa configuración primero.",
       "all_configured": "Estos electrodomésticos ya los gestiona otra entrada de Sub-Zero.",
       "no_appliances": "No se encontraron electrodomésticos conectados en esta cuenta.",
       "wrong_account": "Inicia sesión con la cuenta de Sub-Zero original.",

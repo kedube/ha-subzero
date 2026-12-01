@@ -43,6 +43,7 @@
     },
     "abort": {
       "already_configured": "Dieses Konto ist bereits eingerichtet. Öffne „Konfigurieren“ beim vorhandenen Sub-Zero-Eintrag, um Hausgeräte hinzuzufügen.",
+      "already_in_progress": "Dieses Konto wird bereits eingerichtet. Schließe diese Einrichtung zuerst ab oder brich sie ab.",
       "all_configured": "Diese Hausgeräte werden bereits von einem anderen Sub-Zero-Eintrag verwaltet.",
       "no_appliances": "In diesem Konto wurden keine verbundenen Hausgeräte gefunden.",
       "wrong_account": "Melde dich mit dem ursprünglichen Sub-Zero-Konto an.",

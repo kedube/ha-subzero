@@ -174,7 +174,7 @@ def firebase_alerts_issue(entry_id: str) -> str:
 
 @callback
 def async_delete_entry_issues(hass: HomeAssistant, entry_id: str) -> None:
-    """Drop every repair raised for an entry, once it is removed."""
+    """Drop every repair raised for an entry, once it is removed or disabled."""
     prefixes = (removed_appliance_issue(entry_id, ""), firebase_alerts_issue(entry_id))
     for domain, issue_id in list(ir.async_get(hass).issues):
         if domain == DOMAIN and issue_id.startswith(prefixes):
@@ -206,11 +206,11 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
         )
         self._checks_stopped = False
         self._check_task: asyncio.Task | None = None
-        # When the latest check reopened the channel, the latest alert arrived, and
-        # the latest alert check started.
+        # When the latest check reopened the channel, and the latest alert arrived.
         self._last_check: datetime | None = None
         self._alert_at: datetime | None = None
-        self._last_alert_check: datetime | None = None
+        # When the latest alert check started, in monotonic seconds.
+        self._last_alert_check: float | None = None
         self._watch_until: datetime | None = None
         # Since when a door has reported open.
         self._door_opened: datetime | None = None
@@ -497,9 +497,13 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
         self._shorten_check()
         if self._unsub_alert_check is not None:
             return
-        delay = timedelta(seconds=ALERT_CHECK_DELAY)
+        delay = ALERT_CHECK_DELAY
         if self._last_alert_check is not None:
-            delay = max(delay, self._last_alert_check + ALERT_CHECK_INTERVAL - now)
+            # Monotonic, so a clock set back doesn't hold alert checks off.
+            delay = max(
+                delay,
+                self._last_alert_check + ALERT_CHECK_INTERVAL.total_seconds() - time.monotonic(),
+            )
         self._unsub_alert_check = async_call_later(self.hass, delay, self._alert_check_job)
 
     @callback
@@ -514,7 +518,13 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
         ):
             # A check that started after the latest alert already covers it.
             return
-        self._last_alert_check = dt_util.utcnow()
+        if self.check_running:
+            # It started before the alert, so the alert check follows it.
+            self._unsub_alert_check = async_call_later(
+                self.hass, ALERT_CHECK_DELAY, self._alert_check_job
+            )
+            return
+        self._last_alert_check = time.monotonic()
         self._start_check_task("alert")
 
     async def async_check_now(self) -> None:
@@ -562,7 +572,9 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
             self._renewed = False
             return
         skipped = self.push_stats["skipped_reads"]
-        await self._async_refresh_for("check")
+        # With push down, the read stands in for it as an outage read does, so what it
+        # finds isn't something push missed.
+        await self._async_refresh_for("outage" if record["result"] == "disconnected" else "check")
         if (
             answered is False
             and self.last_update_success
@@ -592,7 +604,6 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
         result, and how long the snapshot took.
         """
         async with self._state_lock:
-            self._channel_snapshot = self.hass.loop.create_future()
             self._late_snapshot = None
             self._last_check = dt_util.utcnow()
             record["time"] = self._last_check.isoformat()
@@ -601,6 +612,7 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
                 # channel anyway. The status read that follows answers instead.
                 record["result"] = "disconnected"
                 return None
+            self._channel_snapshot = self.hass.loop.create_future()
             self.push_stats["channel_reopens"] += 1
             connection = self.client.connections
             started = time.monotonic()
@@ -1410,13 +1422,13 @@ class SubZeroAccount:
         self._unsub_connection_check = None
         if self.hass.is_stopping or self.entry.pref_disable_polling:
             return
-        now = dt_util.utcnow()
-        received = self.client.notification_stats.get("last_received")
-        last = dt_util.parse_datetime(received) if isinstance(received, str) else None
-        if last is not None and now < last + CONNECTION_CHECK_INTERVAL:
-            # A message shows the connection delivers, so the wait starts from it.
-            self._schedule_connection_check(last + CONNECTION_CHECK_INTERVAL - now)
-            return
+        if (received := self.client.last_message_at) is not None:
+            # Monotonic, so a clock set back doesn't hold the check off.
+            wait = received + CONNECTION_CHECK_INTERVAL.total_seconds() - time.monotonic()
+            if wait > 0:
+                # A message shows the connection delivers, so the wait starts from it.
+                self._schedule_connection_check(timedelta(seconds=wait))
+                return
         self._schedule_connection_check()
         if not self.client.push_connected:
             # Reconnecting reopens every channel.
@@ -1437,6 +1449,8 @@ class SubZeroAccount:
 
     async def async_setup(self) -> None:
         if not self.coordinators:
+            # With nothing selected, no repair about a removed appliance applies.
+            self.report_removed_appliances(set())
             return
         metadata_error: ApiError | None = None
         try:
@@ -1448,7 +1462,7 @@ class SubZeroAccount:
         except ApiError as error:
             metadata_error = error
         else:
-            self._report_removed_appliances({appliance.id for appliance in appliances})
+            self.report_removed_appliances({appliance.id for appliance in appliances})
             units = {appliance.id: appliance.temperature_unit for appliance in appliances}
             for coordinator in self.coordinators.values():
                 if coordinator.device_id in units:
@@ -1522,7 +1536,7 @@ class SubZeroAccount:
             self.entry.async_on_unload(self._cancel_connection_check)
 
     @callback
-    def _report_removed_appliances(self, account: set[str]) -> None:
+    def report_removed_appliances(self, account: set[str]) -> None:
         """Raise a repair for each selected appliance the account no longer lists.
 
         Such an appliance never reports again, and nothing else says why. The repair

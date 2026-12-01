@@ -331,6 +331,9 @@ def appliance_datetime(value, zone: tzinfo | None = None) -> datetime | None:
         parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
+    if not 1 < parsed.year < 9999:
+        # Converted to another zone, or moved by a few minutes, it would be out of range.
+        return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=zone or dt_util.get_default_time_zone())
     return parsed
@@ -594,6 +597,31 @@ def snap_to_range(value: int, bounds: tuple[float, float] | None) -> int:
     if upper < value <= upper + CELSIUS_SLACK:
         return round(upper)
     return value
+
+
+# Ovens and their probes take setpoints in 5 °F steps, refrigeration in whole degrees.
+OVEN_SETPOINT_STEP = 5
+
+
+def setpoint_step(key: str) -> int:
+    """The °F step between the setpoints a temperature control takes."""
+    return OVEN_SETPOINT_STEP if key.startswith("cav") else 1
+
+
+def celsius_step(step: float) -> float:
+    """The Celsius step by which each press moves to the next °F setpoint.
+
+    The largest half degree under the °F step: shown to a tenth of a degree, a value a step
+    away converts to within half a °F step of the next setpoint, so it rounds onto it.
+    """
+    return math.floor(step * 10 / 9) / 2
+
+
+def setpoint_value(key: str, value: float, bounds: tuple[float, float] | None) -> int:
+    """The °F setpoint `key` is sent for `value`, which may be converted from Celsius."""
+    step = setpoint_step(key)
+    # The ranges' ends are whole steps, so a snapped value stays in range.
+    return step * round(snap_to_range(round(value), bounds) / step)
 
 
 def validate_control_properties(

@@ -31,6 +31,8 @@ from .const import (
 )
 
 API_BASE = "https://prod.iot.subzero.com"
+# The API that appliance commands, opening update channels among them, go to.
+APPLIANCE_API = "consumerapp"
 SIGNALR_ORIGIN = "https://sznacasigprod.service.signalr.net"
 SEPARATOR = "\x1e"
 PING_INTERVAL = 15
@@ -526,6 +528,8 @@ class SubZeroClient:
         # Any message from a selected appliance, including ones without state, shows
         # that its update channel is still delivering.
         self.last_messages: dict[str, str] = {}
+        # When the latest appliance message arrived, in monotonic seconds.
+        self.last_message_at: float | None = None
 
     @property
     def _api_token(self) -> str:
@@ -603,9 +607,13 @@ class SubZeroClient:
                     raise (ConnectionLimitReached if full else RateLimited)(delay, name)
                 if scope == "signalr":
                     self._signalr_refusals = 0
-                if response.status == 403 and not token_request:
+                # The SignalR service's token comes from negotiateUser, which the next
+                # connection asks for again, so its refusal isn't one of the sign-in.
+                if response.status == 403 and not token_request and scope != "signalr":
                     raise Forbidden("Sub-Zero requires a new sign-in.")
-                if response.status == 401 or (token_request and response.status in (400, 403)):
+                if (response.status == 401 and scope != "signalr") or (
+                    token_request and response.status in (400, 403)
+                ):
                     raise InvalidAuth("Sub-Zero requires a new sign-in.")
                 if appliance_command and (200 <= response.status < 300 or response.status == 500):
                     body = (await response.text(errors="replace")).strip()
@@ -622,7 +630,9 @@ class SubZeroClient:
                     ):
                         return {}
                     if response.status < 300:
-                        return _object(result)
+                        if isinstance(result, dict):
+                            return result
+                        raise ApiError("Sub-Zero returned an invalid API response.")
                 if response.status != 200:
                     raise ApiError(
                         f"Sub-Zero returned HTTP {response.status}.", status=response.status
@@ -641,7 +651,8 @@ class SubZeroClient:
                     if isinstance(payload, list):
                         raise ApiError("Sub-Zero returned an invalid API response.")
                     return _object(payload)
-                except ValueError:
+                # _object's own error is about notifications: an empty body, say, isn't one.
+                except ValueError, ApiError:
                     raise ApiError("Sub-Zero returned an invalid API response.") from None
         except aiohttp.ClientError, TimeoutError:
             raise ApiError("Could not connect to Sub-Zero.") from None
@@ -1100,8 +1111,10 @@ class SubZeroClient:
                             report(device_id, error)
                     else:
                         _LOGGER.debug("Update channel accepted for appliance %d", index)
-                        report(device_id, ChannelOpened())
-                        pending_channels.discard(device_id)
+                        if device_id in pending_channels:
+                            # Unless pushed state already showed it open.
+                            report(device_id, ChannelOpened())
+                            pending_channels.discard(device_id)
                 if pending_channels:
                     await asyncio.sleep(max(backoff, limited) + random.uniform(0, 5))
                     backoff = min(backoff * 2, MAX_RECONNECT_DELAY)
@@ -1149,6 +1162,7 @@ class SubZeroClient:
                             continue
                         self.notification_stats["received"] += 1
                         self.notification_stats["last_received"] = datetime.now(UTC).isoformat()
+                        self.last_message_at = time.monotonic()
                         try:
                             parsed = parse_notification(event, self.tokens["user_id"], device_ids)
                         except ApiError as error:
@@ -1161,8 +1175,14 @@ class SubZeroClient:
                             self.notification_stats["ignored"] += 1
                             continue
                         device_id, update = parsed
-                        if not update.properties.keys().isdisjoint(STATE_KEYS):
+                        if (
+                            device_id in pending_channels
+                            and not update.properties.keys().isdisjoint(STATE_KEYS)
+                        ):
+                            # State pushed before the channel opened shows that it delivers,
+                            # so it isn't opened, and an error from opening it doesn't count.
                             pending_channels.discard(device_id)
+                            yield device_id, ChannelOpened()
                         yield device_id, update
                     now = time.monotonic()
                     if replacing is not None and replacing.done():
@@ -1192,6 +1212,10 @@ class SubZeroClient:
                         else:
                             end = renewal
                             return
+                    if replacing is None:
+                        # A replacement opens every channel, so while a 429 holds the
+                        # appliance API back, it would only end the connection that works.
+                        retry_at = max(retry_at, self._holds.get(APPLIANCE_API, (0.0,))[0])
                     if (
                         replacing is None
                         and now >= retry_at

@@ -43,6 +43,7 @@
     },
     "abort": {
       "already_configured": "此账户已配置。请在现有的 Sub-Zero 条目上打开“配置”以添加电器。",
+      "already_in_progress": "此账户正在配置中。请先完成或取消该配置。",
       "all_configured": "这些电器已由另一个 Sub-Zero 条目管理。",
       "no_appliances": "此账户中未找到已连接的电器。",
       "wrong_account": "请使用原来的 Sub-Zero 账户登录。",

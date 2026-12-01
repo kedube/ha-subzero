@@ -437,9 +437,12 @@ def panel_message(hass: HomeAssistant, appearance: dict[str, dict[str, str]]) ->
     appliances = []
     for entry in panel_entries(hass):
         states = _appliance_states(hass, entry)
+        # A device the user disabled is left out, as its entities are. Disabling it
+        # disables them, and those registry updates resend the message.
         registered = {
             identifier: device
             for device in dr.async_entries_for_config_entry(devices, entry.entry_id)
+            if not device.disabled
             for domain, identifier in device.identifiers
             if domain == DOMAIN
         }

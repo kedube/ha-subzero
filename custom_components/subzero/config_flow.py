@@ -38,6 +38,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import (
+    SubZeroAccount,
     firebase_alerts_enabled,
     follow_up_checks_enabled,
     selected_devices,
@@ -481,6 +482,11 @@ class SubZeroOptionsFlow(config_entries.OptionsFlowWithReload):
             except ApiError:
                 errors["base"] = "cannot_connect"
                 appliances = []
+            else:
+                if isinstance(runtime, SubZeroAccount):
+                    # An appliance back on the account needs no repair, even if
+                    # nothing changes here, so the entry doesn't reload.
+                    runtime.report_removed_appliances({appliance.id for appliance in appliances})
             # Without a fresh list, the saved selection is offered so the other settings
             # can still change, such as turning off Firebase alerts during a rate limit.
             configured = configured_devices(self.hass, entry.entry_id)

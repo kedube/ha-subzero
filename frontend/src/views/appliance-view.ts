@@ -107,6 +107,8 @@ export class ApplianceView extends LitElement {
   private clock = Date.now();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private stopHelpers: (() => void) | undefined;
+  // How many calls each control has made, so only the latest one's failure is shown.
+  private readonly latestCalls = new Map<string, number>();
   // The Appliance event entity's history, on the view's clock; its replies draw the view again.
   private readonly eventLog = new HistoryCache(
     () => this.requestUpdate(),
@@ -186,10 +188,16 @@ export class ApplianceView extends LitElement {
     // control waits until the last of them has.
     this.pending = { ...this.pending, [key]: (this.pending[key] ?? 0) + 1 };
     this.errors = without(this.errors, key);
+    const call = (this.latestCalls.get(key) ?? 0) + 1;
+    this.latestCalls.set(key, call);
     try {
       await applyAction(hass, action, value);
     } catch (error) {
-      this.errors = { ...this.errors, [key]: errorMessage(error) || translatorFor(hass)("full.failed") };
+      // A later change replaced this one, so its failure says nothing about the control now, and
+      // would take away the value the later call is still sending.
+      if (this.latestCalls.get(key) === call) {
+        this.errors = { ...this.errors, [key]: errorMessage(error) || translatorFor(hass)("full.failed") };
+      }
     } finally {
       const left = (this.pending[key] ?? 1) - 1;
       this.pending = left > 0 ? { ...this.pending, [key]: left } : without(this.pending, key);

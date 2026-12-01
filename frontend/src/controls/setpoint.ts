@@ -35,6 +35,10 @@ export class SzSetpoint extends ControlElement<Setpoint> {
     super.disconnectedCallback();
   }
 
+  protected override drafting(): boolean {
+    return this.commitTimer !== undefined;
+  }
+
   private shown(): number | null {
     return typeof this.optimistic === "number" ? this.optimistic : (this.control?.value ?? null);
   }

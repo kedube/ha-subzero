@@ -16,6 +16,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.subzero.alert_loc_keys import ALERT_LOCATION_KEYS
 from custom_components.subzero.api import ApiError, RateLimited
+from custom_components.subzero.auth import InvalidAuth
 from custom_components.subzero.fcm import PushClient, header_parameter, parse_alert
 from tests.common import (
     async_capture_events,
@@ -676,6 +677,98 @@ async def test_stopped_firebase_listener_task_is_restarted(cloud_appliance, monk
     await asyncio.wait_for(recreated.wait(), timeout=1)
     await manager.stop()
     assert len(instances) >= 2
+
+
+class StartedPush:
+    """A Firebase listener that signs in at once and keeps listening."""
+
+    def __init__(self, callback, config, credentials, save, **kwargs):
+        self.do_listen = False
+        self.tasks = []
+        self.credentials = {"fcm": {"registration": {"token": "test-token"}}}
+
+    async def checkin_or_register(self):
+        return "test-token"
+
+    async def start(self):
+        self.do_listen = True
+
+    async def stop(self):
+        self.do_listen = False
+
+    def is_started(self):
+        return self.do_listen
+
+
+async def until(condition):
+    async with asyncio.timeout(1):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+@oven
+async def test_an_appliance_without_state_is_synced_once_it_reports(cloud_appliance, monkeypatch):
+    """Meanwhile the others aren't synced again at the retry interval, as if it failed."""
+    manager = cloud_appliance.entry.runtime_data.alerts
+    client = cloud_appliance.client
+    client.alert_registration = AsyncMock(return_value=None)
+    client.register_for_alerts = AsyncMock()
+    client.alert_types = AsyncMock(return_value=set())
+    client.subscribe_alerts = AsyncMock()
+    reported = dict(cloud_appliance.coordinator.data)
+    cloud_appliance.coordinator.data = {}
+    sync = manager._sync
+    syncs = 0
+
+    async def counted(psid, token):
+        nonlocal syncs
+        syncs += 1
+        return await sync(psid, token)
+
+    monkeypatch.setattr("custom_components.subzero.fcm.PushClient", StartedPush)
+    monkeypatch.setattr("custom_components.subzero.fcm.RETRY_INTERVAL", 0.01)
+    monkeypatch.setattr("custom_components.subzero.fcm.HEALTH_CHECK_INTERVAL", 0.01)
+    monkeypatch.setattr(manager, "_remove_subscriptions", AsyncMock(return_value=True))
+    monkeypatch.setattr(manager, "_sync", counted)
+    manager._task = asyncio.create_task(manager._run())
+    try:
+        await until(lambda: syncs == 1)
+        await asyncio.sleep(0.1)
+        assert syncs == 1
+        assert not manager.subscription_healthy
+        client.subscribe_alerts.assert_not_awaited()
+        cloud_appliance.coordinator.data = reported
+        await until(lambda: manager.subscription_healthy)
+        assert syncs == 2
+        client.subscribe_alerts.assert_awaited_once()
+    finally:
+        await manager.stop()
+
+
+@oven
+async def test_a_working_sync_clears_the_last_error(cloud_appliance, monkeypatch):
+    """The listener stays up, so only a pass that works shows the error is over."""
+    manager = cloud_appliance.entry.runtime_data.alerts
+    results = iter([InvalidAuth("Sign in again"), True])
+    syncs = 0
+
+    async def sync(psid, token):
+        nonlocal syncs
+        syncs += 1
+        if isinstance(result := next(results, True), Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr("custom_components.subzero.fcm.PushClient", StartedPush)
+    monkeypatch.setattr("custom_components.subzero.fcm.RETRY_INTERVAL", 0.01)
+    monkeypatch.setattr(manager, "_sync", sync)
+    manager._task = asyncio.create_task(manager._run())
+    try:
+        await until(lambda: syncs == 2 and manager.subscription_healthy)
+        await asyncio.sleep(0.01)
+        assert manager.last_error is None
+    finally:
+        await manager.stop()
 
 
 @oven

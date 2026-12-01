@@ -542,6 +542,34 @@ async def test_celsius_range_ends_snap_to_the_fahrenheit_range(
     controls.client.set_property.assert_awaited_once_with("test-fridge", key, fahrenheit)
 
 
+async def test_celsius_setpoints_show_tenths_and_step_to_the_next_fahrenheit(hass, controls):
+    """A whole °F setpoint shows to a tenth of a °C, so choosing what's shown keeps it."""
+    hass.config.units = METRIC_SYSTEM
+    await controls.updates.put(("test-fridge", StateUpdate({"ref_set_temp": 37}, full=False)))
+    await hass.async_block_till_done()
+    setpoint = hass.states.get("number.kitchen_refrigerator_setpoint")
+    assert setpoint.state == "2.8"
+    # Half a °C is 0.9 °F, so each press reaches the next whole °F.
+    assert setpoint.attributes["step"] == 0.5
+    for celsius, fahrenheit in ((2.8 + 0.5, 38), (2.8 - 0.5, 36)):
+        controls.client.set_property.reset_mock()
+        await hass.services.async_call(
+            "number",
+            "set_value",
+            {"entity_id": setpoint.entity_id, "value": celsius},
+            blocking=True,
+        )
+        controls.client.set_property.assert_awaited_once_with(
+            "test-fridge", "ref_set_temp", fahrenheit
+        )
+
+
+async def test_fahrenheit_setpoints_stay_whole(hass, controls):
+    setpoint = hass.states.get("number.kitchen_refrigerator_setpoint")
+    assert setpoint.state == "38"
+    assert setpoint.attributes["step"] == 1
+
+
 @pytest.mark.parametrize("controls", ["K", None], indirect=True)
 async def test_unknown_temperature_units_keep_other_controls(hass, controls):
     assert hass.states.get("number.kitchen_refrigerator_setpoint") is None

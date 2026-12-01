@@ -11,9 +11,18 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.temperature import display_temp
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from . import SubZeroConfigEntry
-from .controls import is_finite_number, supports_control, temperature_range
+from .controls import (
+    celsius_step,
+    is_finite_number,
+    setpoint_step,
+    setpoint_value,
+    supports_control,
+    temperature_range,
+)
 from .entity import SubZeroEntity, async_setup_entities
 
 DESCRIPTIONS = tuple(
@@ -51,15 +60,22 @@ async def async_setup_entry(
 
 class SubZeroClimate(SubZeroEntity, ClimateEntity):
     _attr_native_temperature_unit = UnitOfTemperature.FAHRENHEIT
-    _attr_target_temperature_step = 1
 
     def __init__(self, coordinator, description):
         super().__init__(coordinator, description)
         self._prefix = description.key.split("_", 1)[0]
         self._oven = self._prefix in {"cav", "cav2"}
         self._attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT] if self._oven else [HVACMode.COOL]
-        if self._oven:
-            self._attr_target_temperature_step = 5
+
+    @property
+    def _celsius(self) -> bool:
+        return self.hass.config.units.temperature_unit != UnitOfTemperature.FAHRENHEIT
+
+    @property
+    def target_temperature_step(self) -> float:
+        step = setpoint_step(self.entity_description.key)
+        # Home Assistant takes the step in the user's unit as it is.
+        return celsius_step(step) if self._celsius else step
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
@@ -138,12 +154,27 @@ class SubZeroClimate(SubZeroEntity, ClimateEntity):
     @property
     def min_temp(self) -> float:
         state = self.coordinator.start_state
-        return (temperature_range(self.entity_description.key, state) or (85, 550))[0]
+        lower = (temperature_range(self.entity_description.key, state) or (85, 550))[0]
+        return min(lower, self._shown(lower))
 
     @property
     def max_temp(self) -> float:
         state = self.coordinator.start_state
-        return (temperature_range(self.entity_description.key, state) or (85, 550))[1]
+        upper = (temperature_range(self.entity_description.key, state) or (85, 550))[1]
+        return max(upper, self._shown(upper))
+
+    def _shown(self, end: float) -> float:
+        """A range end as Home Assistant shows it, converted back to °F.
+
+        It shows Celsius users the range rounded to a tenth of a degree, then checks what
+        they send, converted back, against the °F range exactly. The end it shows can land
+        just past the range, so the range reaches it.
+        """
+        unit = self.hass.config.units.temperature_unit
+        if unit == UnitOfTemperature.FAHRENHEIT:
+            return end
+        shown = display_temp(self.hass, end, UnitOfTemperature.FAHRENHEIT, self.precision)
+        return TemperatureConverter.convert(shown, unit, UnitOfTemperature.FAHRENHEIT)
 
     async def async_set_temperature(self, **kwargs) -> None:
         value = kwargs.get(ATTR_TEMPERATURE)
@@ -152,10 +183,12 @@ class SubZeroClimate(SubZeroEntity, ClimateEntity):
         mode = kwargs.get("hvac_mode")
         if mode is not None and mode not in self.hvac_modes:
             raise ServiceValidationError("The appliance does not support that mode.")
+        key = self.entity_description.key
+        native = setpoint_value(key, value, temperature_range(key, self.coordinator.start_state))
         if self._oven and mode == HVACMode.HEAT:
-            await self.coordinator.async_start(f"{self._prefix}_unit_on", round(value))
+            await self.coordinator.async_start(f"{self._prefix}_unit_on", native)
             return
-        properties = {self.entity_description.key: round(value)}
+        properties = {key: native}
         if self._oven and mode is not None:
             properties[f"{self._prefix}_unit_on"] = False
         await self.coordinator.async_set_properties(properties)

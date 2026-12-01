@@ -119,7 +119,7 @@ The entities work like any others in Home Assistant, for example on a dashboard:
 
 Things that apply to every appliance:
 
-- **Temperatures** work in Celsius and Fahrenheit. Home Assistant shows temperatures and accepts setpoints in your preferred unit. Appliances store setpoints in whole degrees Fahrenheit, so a Celsius setpoint may be rounded.
+- **Temperatures** work in Celsius and Fahrenheit. Home Assistant shows temperatures and accepts setpoints in your preferred unit. Appliances take setpoints in whole degrees Fahrenheit, and ovens in 5 °F steps, so a setpoint in Celsius is rounded to the nearest one the appliance takes. In Celsius, setpoints step by 0.5 °C, or 2.5 °C for ovens, so each step reaches the next setpoint the appliance takes.
 - **Sabbath mode** blocks every change except turning it off, as the appliance does. While it's on, climate entities, setpoints, switches, buttons, and selects are unavailable. The **Mode** control stays available, so choosing **Normal** (or **Off** on a dishwasher) turns Sabbath mode off. Sensors keep reporting.
 - **Active faults** shows the number of active faults, with their codes, severity, and any title and resolution steps Sub-Zero provides. It refreshes every 30 minutes. Faults are cleared at the appliance. The history keeps the count, not the fault details.
 - **Statistics.** Display temperatures, oven and probe temperatures, filter life remaining, and Wi-Fi signal keep long-term statistics, so their graphs go back further than the recorder's history.

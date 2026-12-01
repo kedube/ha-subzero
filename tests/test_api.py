@@ -723,6 +723,8 @@ async def test_stream_surfaces_channel_errors_without_leaking_tasks(tokens, erro
     client.open_channel = open_channel
     stream = client.watch(["test-fridge"])
     try:
+        # Pushed state shows the channel delivers before its open request returns.
+        assert await anext(stream) == ("test-fridge", api.ChannelOpened())
         assert await anext(stream) == (
             "test-fridge",
             api.StateUpdate({"ref_door_ajar": True}, full=False),
@@ -778,6 +780,36 @@ async def test_channel_events_arrive_without_a_message_or_ping(tokens):
     try:
         async with asyncio.timeout(1):
             assert await anext(stream) == ("test-fridge", offline)
+    finally:
+        await stream.aclose()
+
+
+async def test_pushed_state_opens_a_channel_still_waiting_its_turn(tokens):
+    """After a reconnect, an appliance can push before its channel is opened.
+
+    Its channel delivers, so it counts as open and isn't opened again.
+    """
+    release = asyncio.Event()
+    opened = []
+
+    async def open_channel(device_id):
+        opened.append(device_id)
+        await release.wait()
+
+    push = json.dumps(notification({"ref_door_ajar": True}, device="test-oven"))
+    _, _, stream = mocked_stream(
+        tokens, open_channel, ["test-fridge", "test-oven"], [push + api.SEPARATOR]
+    )
+    try:
+        async with asyncio.timeout(1):
+            assert await anext(stream) == ("test-oven", api.ChannelOpened())
+            assert await anext(stream) == (
+                "test-oven",
+                api.StateUpdate({"ref_door_ajar": True}, full=False),
+            )
+            release.set()
+            assert await anext(stream) == ("test-fridge", api.ChannelOpened())
+        assert opened == ["test-fridge"]
     finally:
         await stream.aclose()
 
@@ -893,6 +925,16 @@ async def test_accepted_channel_opening_returns_quietly(hass, control_server, to
     control_server["response"] = response
     client = api.SubZeroClient(async_get_clientsession(hass), "test-key", tokens)
     await client.open_channel("test-fridge")
+
+
+@pytest.mark.parametrize("response", ["null", "[]", "not json"])
+async def test_an_unusable_command_answer_is_an_invalid_api_response(
+    hass, control_server, tokens, response
+):
+    control_server["response"] = response
+    client = api.SubZeroClient(async_get_clientsession(hass), "test-key", tokens)
+    with pytest.raises(api.ApiError, match="invalid API response"):
+        await client.open_channel("test-fridge")
 
 
 async def test_control_writes_use_the_authenticated_app_envelope(hass, control_server, tokens):
@@ -1378,6 +1420,94 @@ async def test_refused_renewal_keeps_the_current_connection(
         assert [(limit["api"], limit["retry_after"]) for limit in client.rate_limits] == [
             ("signalr", 1)
         ]
+    finally:
+        await stream.aclose()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_signalr_service_refusing_its_token_is_not_a_sign_in_failure(
+    hass, aiohttp_server, monkeypatch, socket_enabled, status
+):
+    """Its token comes from negotiateUser, which the next attempt asks for again."""
+    sockets = []
+
+    async def negotiate(request):
+        return web.json_response({}, status=status)
+
+    await signalr_servers(aiohttp_server, monkeypatch, sockets, negotiate)
+    client = api.SubZeroClient(async_get_clientsession(hass), "test-key", make_tokens())
+    stream = client.watch(["test-fridge"])
+    with pytest.raises(api.ApiError) as raised:
+        async with asyncio.timeout(5):
+            await anext(stream)
+    assert raised.value.status == status
+    assert not isinstance(raised.value, InvalidAuth)
+    assert sockets == []
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_signalr_service_refusing_a_renewal_token_keeps_the_connection(
+    hass, aiohttp_server, monkeypatch, socket_enabled, status
+):
+    negotiated = []
+    sockets = []
+
+    async def negotiate(request):
+        negotiated.append(len(sockets))
+        if len(negotiated) == 2:
+            return web.json_response({}, status=status)
+        return web.json_response({"connectionToken": "connection"})
+
+    await signalr_servers(aiohttp_server, monkeypatch, sockets, negotiate)
+    monkeypatch.setattr(api, "notification_lifetime", lambda _: 0.2)
+    monkeypatch.setattr(api, "RECONNECT_DELAY", 0.01)
+    monkeypatch.setattr(api.random, "uniform", lambda low, high: low)
+    client = api.SubZeroClient(async_get_clientsession(hass), "test-key", make_tokens())
+    stream = client.watch(["test-fridge"])
+    snapshots = []
+    try:
+        async with asyncio.timeout(5):
+            async for _, event in stream:
+                if isinstance(event, api.StateUpdate):
+                    snapshots.append(client.connections)
+                    if len(snapshots) == 2:
+                        break
+        # The refused renewal left the first connection open, and the retry replaced it.
+        assert snapshots == [1, 2]
+        assert len(sockets) == 2 and sockets[0].closed
+        assert [{**attempt, "time": None} for attempt in client.failed_connections] == [
+            {"time": None, "error": f"Sub-Zero returned HTTP {status}.", "renewal": True}
+        ]
+    finally:
+        await stream.aclose()
+
+
+async def test_renewal_waits_while_the_appliance_api_is_held_back(
+    hass, aiohttp_server, monkeypatch, socket_enabled
+):
+    """A replacement opens every channel, so it would fail and end the connection that works."""
+    sockets = []
+
+    async def negotiate(request):
+        return web.json_response({"connectionToken": "connection"})
+
+    await signalr_servers(aiohttp_server, monkeypatch, sockets, negotiate)
+    monkeypatch.setattr(api, "notification_lifetime", lambda _: 0.2)
+    client = api.SubZeroClient(async_get_clientsession(hass), "test-key", make_tokens())
+    stream = client.watch(["test-fridge"])
+    try:
+        async with asyncio.timeout(5):
+            assert isinstance((await anext(stream))[1], api.ChannelOpened)
+            assert (await anext(stream))[1].full
+            # A status read was refused with Retry-After: 1 just before the renewal was due.
+            held_until = time.monotonic() + 1
+            client._holds[api.APPLIANCE_API] = (held_until, "get", False)
+            async for _, event in stream:
+                if isinstance(event, api.StateUpdate) and event.full:
+                    break
+        assert time.monotonic() >= held_until
+        assert len(sockets) == 2 and sockets[0].closed
+        assert client.connections == 2
     finally:
         await stream.aclose()
 
@@ -2103,6 +2233,14 @@ async def test_http_404_on_other_endpoints_keeps_the_status(fault_server, tokens
             await api.SubZeroClient(session, "test-key", tokens).appliances()
     assert str(error.value) == "Sub-Zero returned HTTP 404."
     assert error.value.status == 404
+
+
+async def test_an_empty_answer_is_an_invalid_api_response(api_server, tokens):
+    """Not an invalid notification, which would point the wrong way."""
+    api_server["response"] = None
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(api.ApiError, match="invalid API response"):
+            await api.SubZeroClient(session, "test-key", tokens).appliances()
 
 
 async def test_dict_endpoints_reject_a_list_body(api_server, tokens):

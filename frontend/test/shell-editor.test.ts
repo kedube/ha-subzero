@@ -385,7 +385,33 @@ describe("sz-appearance-editor", () => {
     editor.appliance = { ...FRIDGE, appearance: { ...DEFAULT_APPEARANCE, finish: "stainless" } };
     await settle(editor);
     expect(radio(editor, "Handles", "Pro").getAttribute("aria-checked")).toBe("true");
-    expect(radio(editor, "Finish", "Black").getAttribute("aria-checked")).toBe("true");
+    // The finish wasn't touched here, so it follows the other save.
+    expect(radio(editor, "Finish", "Stainless steel").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("saves its edits without undoing another admin's save", async () => {
+    const { editor, callWS } = await mount();
+    radio(editor, "Handles", "Pro").click();
+    await settle(editor);
+    editor.appliance = { ...FRIDGE, appearance: { ...DEFAULT_APPEARANCE, finish: "black" } };
+    await settle(editor);
+    button(editor, "Save").click();
+    await settle(editor);
+    expect(callWS).toHaveBeenCalledWith({
+      type: "subzero/panel/set_appearance",
+      appliance_id: "app-fridge",
+      appearance: { handle: "pro" },
+    });
+  });
+
+  it("goes back to the saved panel color when the panel finish is picked again", async () => {
+    const { editor } = await mount({ ...FRIDGE, appearance: { ...DEFAULT_APPEARANCE, finish: "panel", panel_color: "#5b3a29" } });
+    radio(editor, "Finish", "Stainless steel").click();
+    await settle(editor);
+    radio(editor, "Finish", "Panel-ready").click();
+    await settle(editor);
+    expect(last(fake.inputs)!.appearance).toMatchObject({ finish: "panel", panel_color: "#5b3a29" });
+    expect(button(editor, "Save").disabled).toBe(true);
   });
 
   it("starts over for a different appliance", async () => {

@@ -11,6 +11,7 @@ import {
   isHexColor,
   panelColorName,
   previewSpec,
+  rebaseAppearance,
   sameAppearance,
 } from "../data/appearance";
 import { panelHelpers } from "../data/helpers";
@@ -74,10 +75,13 @@ export class AppearanceEditor extends LitElement {
     const appliance = this.appliance;
     if (!changed.has("appliance") || !appliance) return;
     const other = changed.get("appliance")?.appliance_id !== appliance.appliance_id;
-    // A save, or another admin's, arrives as a new appliance. Unsaved edits survive it.
+    // A save, or another admin's, arrives as a new appliance. Unsaved edits survive it, over
+    // what the other admin saved.
     if (other || !this.pending || !this.saved || sameAppearance(this.pending, this.saved)) {
       this.pending = { ...appliance.appearance };
       if (other) this.message = null;
+    } else {
+      this.pending = rebaseAppearance(this.saved, this.pending, appliance.appearance);
     }
     this.saved = appliance.appearance;
   }
@@ -334,8 +338,9 @@ export class AppearanceEditor extends LitElement {
   }
 
   private setFinish(finish: Finish, colors: string[] | undefined): void {
-    const current = this.pending?.panel_color ?? null;
-    const panelColor = finish === "panel" ? current ?? colors?.find(isHexColor) ?? null : null;
+    // Back to the panel finish: the color chosen here, else the saved one, before the first swatch.
+    const current = this.pending?.panel_color ?? this.saved?.panel_color;
+    const panelColor = finish === "panel" ? (isHexColor(current) ? current : (colors?.find(isHexColor) ?? null)) : null;
     this.edit({ finish, panel_color: panelColor });
   }
 

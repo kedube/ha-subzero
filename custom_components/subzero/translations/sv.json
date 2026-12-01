@@ -43,6 +43,7 @@
     },
     "abort": {
       "already_configured": "Det här kontot är redan konfigurerat. Öppna Konfigurera på dess befintliga Sub-Zero-post för att lägga till vitvaror.",
+      "already_in_progress": "Det här kontot håller redan på att konfigureras. Slutför eller avbryt den konfigurationen först.",
       "all_configured": "Dessa vitvaror hanteras redan av en annan Sub-Zero-post.",
       "no_appliances": "Inga anslutna vitvaror hittades på det här kontot.",
       "wrong_account": "Logga in med det ursprungliga Sub-Zero-kontot.",

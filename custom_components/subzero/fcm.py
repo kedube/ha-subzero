@@ -40,6 +40,15 @@ HEALTH_CHECK_INTERVAL = 60
 FAILURES_BEFORE_REPAIR = 3
 
 
+def awaiting_state(data: dict | None) -> bool:
+    """Whether an appliance hasn't yet reported what kind it is, which its alerts follow."""
+    if not data:
+        return True
+    kinds = (is_dishwasher, is_oven, is_fridge, is_wine, is_ice_maker)
+    # A hood has a type but no kind with alerts.
+    return not any(kind(data) for kind in kinds) and appliance_type(data) is None
+
+
 def parse_alert(message: dict) -> tuple[str, datetime, int, int] | None:
     """Read only the appliance identity, code, sequence, and event time."""
     if not isinstance(message, dict) or not isinstance(data := message.get("data"), dict):
@@ -154,6 +163,8 @@ class FcmAlerts:
         # Whether Sub-Zero refused a request in the last sync, as opposed to an
         # appliance that hasn't reported the state its alerts depend on.
         self._sync_refused = False
+        # Appliances that hadn't reported the state their alerts depend on at the last sync.
+        self._waiting: set[str] = set()
         self._failures = 0
 
     @callback
@@ -177,9 +188,11 @@ class FcmAlerts:
 
     @callback
     def _attempt_succeeded(self) -> None:
-        if self._failures >= FAILURES_BEFORE_REPAIR:
-            ir.async_delete_issue(self.hass, DOMAIN, firebase_alerts_issue(self.entry.entry_id))
+        # Whether or not this setup raised it: a reload starts counting again, and the
+        # repair stays until alerts work.
+        ir.async_delete_issue(self.hass, DOMAIN, firebase_alerts_issue(self.entry.entry_id))
         self._failures = 0
+        self.last_error = None
 
     @callback
     def _save(self, **changes: object) -> None:
@@ -289,11 +302,20 @@ class FcmAlerts:
                         next_sync = 0.0
                     else:
                         token = self.push.credentials["fcm"]["registration"]["token"]
+                    if any(
+                        not awaiting_state(coordinator.data)
+                        for device_id in self._waiting
+                        if (coordinator := self.coordinators.get(device_id)) is not None
+                    ):
+                        # An appliance has reported the state its alerts depend on.
+                        next_sync = 0.0
                     if time.monotonic() >= next_sync:
                         self.subscription_healthy = await self._sync(psid, token)
                         if self.subscription_healthy:
                             self.last_sync = datetime.now(UTC).isoformat()
-                        interval = REFRESH_INTERVAL if self.subscription_healthy else RETRY_INTERVAL
+                        # An appliance without state is synced once it reports, rather than
+                        # with every appliance again at the retry interval.
+                        interval = RETRY_INTERVAL if self._sync_refused else REFRESH_INTERVAL
                         next_sync = time.monotonic() + interval
                         failed |= self._sync_refused
                     delay = min(delay, max(1, next_sync - time.monotonic()))
@@ -320,13 +342,12 @@ class FcmAlerts:
     async def _sync(self, psid: str, token: str) -> bool:
         """Renew our own appliance registrations and subscribe to supported codes."""
         succeeded = await self._remove_subscriptions(psid, set(self.coordinators))
-        # Appliances whose alerts depend on state they haven't reported yet.
-        waiting = False
+        waiting: set[str] = set()
         ids = dict(self.entry.data.get("fcm_registration_ids", {}))
         for device_id, coordinator in self.coordinators.items():
             data = coordinator.data
-            if not data:
-                waiting = True
+            if awaiting_state(data):
+                waiting.add(device_id)
                 continue
             if is_dishwasher(data):
                 family = 3
@@ -334,9 +355,6 @@ class FcmAlerts:
                 family = 2
             elif is_fridge(data) or is_wine(data) or is_ice_maker(data):
                 family = 1
-            elif appliance_type(data) is None:
-                waiting = True
-                continue
             else:
                 # Hoods do not have an appliance alert family in the app.
                 continue
@@ -392,6 +410,7 @@ class FcmAlerts:
                 )
                 succeeded = False
         self._sync_refused = not succeeded
+        self._waiting = waiting
         return succeeded and not waiting
 
     async def _remove_subscriptions(self, psid: str, retain: set[str]) -> bool:

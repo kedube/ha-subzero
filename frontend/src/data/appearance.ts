@@ -66,6 +66,21 @@ export function appearanceChanges(
   return changes as Partial<Appearance>;
 }
 
+/**
+ * Unsaved edits made from `base`, moved onto `saved`, an Appearance someone else has saved since:
+ * fields edited here keep their values and the rest take the new ones, so saving the edits
+ * doesn't undo the other save.
+ */
+export function rebaseAppearance(base: Appearance, pending: Appearance, saved: Appearance): Appearance {
+  const rebased: Record<keyof Appearance, unknown> = { ...saved };
+  for (const field of FIELDS) {
+    if (pending[field] !== base[field]) rebased[field] = pending[field];
+  }
+  // A color belongs to the panel finish alone, as the integration saves it.
+  if (rebased.finish !== "panel") rebased.panel_color = null;
+  return rebased as unknown as Appearance;
+}
+
 /** The forms the editor offers, the detected one first if the list somehow lacks it. */
 export function formChoices(appliance: PanelAppliance): string[] {
   const forms = appliance.appearance_options?.forms ?? [];

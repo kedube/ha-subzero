@@ -157,6 +157,46 @@ describe("setpoint", () => {
     expect(root(element).querySelector("[role=alert]")?.textContent).toBe("The temperature is outside the appliance's range.");
   });
 
+  it("keeps a value still being chosen when the last one sent settles", async () => {
+    const { element, sent } = await mount(setpoint);
+    const plus = buttons(element)[1];
+    plus.click();
+    vi.advanceTimersByTime(COMMIT_DELAY_MS);
+    element.pending = true;
+    await settle(element);
+    // The call succeeds, and the entity reports something other than what was sent, as a
+    // Celsius setpoint rounded to whole °F does, so the sent value shows for a while.
+    element.pending = false;
+    await settle(element);
+    vi.advanceTimersByTime(2500 - 300);
+    plus.click();
+    await settle(element);
+    expect(text(element)).toContain("40°F");
+    vi.advanceTimersByTime(300);
+    await settle(element);
+    expect(text(element)).toContain("40°F");
+    plus.click();
+    vi.advanceTimersByTime(COMMIT_DELAY_MS);
+    expect(sent).toEqual([39, 41]);
+  });
+
+  it("keeps a value still being chosen when an earlier call fails", async () => {
+    const { element, sent } = await mount(setpoint);
+    const plus = buttons(element)[1];
+    plus.click();
+    vi.advanceTimersByTime(COMMIT_DELAY_MS);
+    element.pending = true;
+    await settle(element);
+    plus.click();
+    await settle(element);
+    element.pending = false;
+    element.error = "The appliance did not confirm the change.";
+    await settle(element);
+    expect(text(element)).toContain("40°F");
+    vi.advanceTimersByTime(COMMIT_DELAY_MS);
+    expect(sent).toEqual([39, 40]);
+  });
+
   it("is locked with its reason, which it's read out with", async () => {
     const { element, sent } = await mount({ ...setpoint, disabled: true, reason: "Sabbath mode is on. Turn it off to change this." });
     // Marked, not disabled, so the keyboard reaches it and hears why.

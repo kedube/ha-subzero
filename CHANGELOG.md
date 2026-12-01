@@ -2,6 +2,39 @@
 
 Versions have two decimal places and go up by 0.01: 1.00, 1.01, up to 1.99, then 2.00.
 
+## Unreleased
+
+### Changed
+
+- **Oven and probe setpoints are sent in 5 °F steps,** the only ones ovens take. A temperature in between goes to the nearest step, so 200 °C is sent as 390 °F.
+- **In Celsius, setpoints step by 0.5 °C for refrigeration and 2.5 °C for ovens and probes,** so each press moves to the next setpoint the appliance takes, 1 °F or 5 °F away. Steps of 1 °C and 5 °C skipped some.
+- **The sidebar panel leaves out an appliance whose device you've disabled,** as Home Assistant leaves out its entities.
+
+### Fixed
+
+- **An appliance no longer stays unconfirmed after a reconnect when it pushes a change before its update channel is opened.** It counted as never having opened. Live reporting mode showed Disconnected and Remote Ready start choices were refused. Its status was read every minute, or, with **Enable polling for changes** off, it became unavailable every 2 minutes. This lasted until the connection's next renewal, up to 50 minutes later. A cooking oven or a running dishwasher pushes often enough to hit this.
+- **Celsius: climate entities accept the ends of the range they show.** Home Assistant showed a 34–42 °F refrigerator as 1.1–5.6 °C, then refused 1.1 and 5.6 as out of range, since they convert to 33.98 and 42.08 °F. Ovens' ranges did the same.
+- **Celsius: setpoint numbers show tenths of a degree.** They showed whole degrees, so 37 and 38 °F both read 3 °C, and setting the 3 shown changed 38 °F to 37.
+- **An HTTP 401 or 403 from Sub-Zero's live-update service no longer asks you to sign in again.** It stopped live updates until you did, and during a renewal it also closed the connection that was working. Its token comes with each connection attempt, so the connection is now retried, as for other connection errors.
+- **The live connection isn't renewed while Sub-Zero holds back appliance requests after an HTTP 429.** The replacement couldn't open its channels, so it ended the connection that worked for the rest of the wait.
+- **The Firebase appliance alerts repair goes once alerts work after a reload,** such as saving Configure. It stayed until Home Assistant restarted.
+- **The appliance removed repair goes once nothing needs it:** when you deselect the appliance, even if that leaves none, when the appliance is back on the account and you open Configure, and when you disable the integration.
+- **An appliance that hasn't reported yet no longer makes Firebase alerts sync every 5 minutes.** Each sync read every appliance's alert subscriptions again. They now sync hourly, and the waiting appliance as soon as it reports.
+- **An alert that arrives during a check gets its own check once that one ends.** Its check started alongside instead, reopening the channel twice.
+- **Setting Home Assistant's clock back no longer postpones alert checks or the shared connection check.**
+- **An appliance time near year 1 or 9999 counts as no time.** A kitchen timer ending then stopped its sensor and number from updating.
+- **Adding an account that another Add integration dialog is already setting up says so in every language.** The message wasn't translated.
+- **The sidebar panel's temperature buttons no longer drop a press.** A press made just as the last change settled, or just after an earlier change failed, could be lost, and later presses counted from the old value. Celsius users saw this most, as their setpoints come back rounded to whole °F.
+- **The sidebar panel no longer shows an error from a change you've since replaced.** When two changes to one control overlapped and the first failed, its error stayed under the control though the later change worked.
+- **The Appearance editor keeps the panel color when you switch the finish away from Panel-ready and back.** It picked the first color.
+- **Saving in the Appearance editor no longer undoes another administrator's save.** If someone else saved while you had unsaved changes, saving yours put back the old values of the fields you hadn't touched.
+
+### Diagnostics
+
+- **A check while the live connection is down no longer counts what changed meanwhile as a missed push,** in `missed_updates` and `unpushed_changes`, sometimes twice. Push couldn't have reported those changes.
+- `firebase.last_error` clears once alerts work again.
+- An empty or unusable answer from Sub-Zero is reported as an invalid API response, not an invalid notification.
+
 ## 1.15
 
 ### Fixed

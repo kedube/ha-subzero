@@ -43,6 +43,7 @@
     },
     "abort": {
       "already_configured": "Ce compte est déjà configuré. Ouvrez « Configurer » sur son entrée Sub-Zero existante pour ajouter des appareils.",
+      "already_in_progress": "Ce compte est déjà en cours de configuration. Terminez ou annulez d'abord cette configuration.",
       "all_configured": "Ces appareils sont déjà gérés par une autre entrée Sub-Zero.",
       "no_appliances": "Aucun appareil connecté n'a été trouvé sur ce compte.",
       "wrong_account": "Connectez-vous avec le compte Sub-Zero d'origine.",

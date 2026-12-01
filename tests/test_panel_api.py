@@ -368,6 +368,25 @@ async def test_a_disabled_or_removed_entry_leaves_the_panel(
     assert saved_appearance(hass_storage) == {}
 
 
+@pytest.mark.parametrize("cloud_appliance", [FRIDGE], indirect=True)
+async def test_a_disabled_device_leaves_the_panel(hass, cloud_appliance, hass_ws_client):
+    """Like its entities, which disabling the device disables."""
+    client = await hass_ws_client(hass)
+    assert (await subscribe(client))["appliances"]
+    devices = dr.async_get(hass)
+    device = devices.async_get_device_by_identifier(
+        (DOMAIN, "appliance"), cloud_appliance.entry.entry_id
+    )
+    devices.async_update_device(device.id, disabled_by=dr.DeviceEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert await next_message(hass, client) == {"appliances": []}
+
+    devices.async_update_device(device.id, disabled_by=None)
+    await hass.async_block_till_done()
+    [appliance] = (await next_message(hass, client))["appliances"]
+    assert appliance["device_id"] == device.id
+
+
 async def setup_entry(hass, tokens, title: str, appliances: dict[str, dict | None]):
     """Set up an entry for these appliances, each with the state it reports.
 

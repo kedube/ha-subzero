@@ -18,8 +18,10 @@ from . import SubZeroConfigEntry
 from .const import KITCHEN_TIMERS
 from .controls import (
     appliance_datetime,
+    celsius_step,
     is_finite_number,
-    snap_to_range,
+    setpoint_step,
+    setpoint_value,
     supports_control,
     temperature_range,
     timer_minutes,
@@ -159,7 +161,29 @@ class SubZeroNumber(SubZeroEntity, NumberEntity):
             return value / 60000 if type(value) is int else None
         if self.entity_description.key.endswith("_probe_set_temp") and value == 0:
             return None
-        return value if is_finite_number(value) else None
+        if not is_finite_number(value):
+            return None
+        if self._celsius:
+            # Home Assistant converts with as many decimals as the value has, so a
+            # whole °F setpoint would show, and be chosen, in whole °C.
+            return float(value)
+        return value
+
+    @property
+    def _celsius(self) -> bool:
+        """Whether a temperature control shows in a unit other than the appliance's °F."""
+        return (
+            self.entity_description.device_class == NumberDeviceClass.TEMPERATURE
+            and self.hass.config.units.temperature_unit != UnitOfTemperature.FAHRENHEIT
+        )
+
+    @property
+    def native_step(self) -> float | None:
+        if self.entity_description.device_class != NumberDeviceClass.TEMPERATURE:
+            return self.entity_description.native_step
+        step = setpoint_step(self.entity_description.key)
+        # Home Assistant takes the step in the user's unit as it is.
+        return celsius_step(step) if self._celsius else step
 
     @property
     def native_min_value(self) -> float:
@@ -209,7 +233,7 @@ class SubZeroNumber(SubZeroEntity, NumberEntity):
         if key == "delay_off_duration":
             native = round(value) * 60000
         elif self.entity_description.device_class == NumberDeviceClass.TEMPERATURE:
-            native = snap_to_range(round(value), temperature_range(key, self.coordinator.data))
+            native = setpoint_value(key, value, temperature_range(key, self.coordinator.data))
         else:
             native = round(value)
         await self.coordinator.async_set_properties({key: native})

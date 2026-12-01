@@ -101,9 +101,17 @@ export abstract class ControlElement<C extends Control> extends LitElement {
     }
   }
 
+  /** Whether the control holds a value the user is still choosing, which it hasn't sent yet. */
+  protected drafting(): boolean {
+    return false;
+  }
+
   protected clearOptimistic(): void {
     clearTimeout(this.settleTimer);
     this.settleTimer = undefined;
+    // A value still being chosen was never sent, so an earlier call's settling or error can't
+    // take it away: the next press would count from the old value, and nothing would be sent.
+    if (this.drafting()) return;
     this.optimistic = undefined;
   }
 

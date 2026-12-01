@@ -4,6 +4,7 @@ import {
   formChoices,
   isHexColor,
   previewSpec,
+  rebaseAppearance,
   sameAppearance,
 } from "../src/data/appearance";
 import type { AppearanceOptions, WallOvenSpec } from "../src/types";
@@ -17,6 +18,29 @@ const FRIDGE_OPTIONS: AppearanceOptions = {
   style: null,
   forms: ["side_by_side", "french_door"],
 };
+
+describe("rebaseAppearance", () => {
+  it("keeps the fields edited here and takes the rest from the newer save", () => {
+    const pending = { ...DEFAULT_APPEARANCE, handle: "pro" as const };
+    const saved = { ...DEFAULT_APPEARANCE, finish: "black" as const, form: "french_door" };
+    expect(rebaseAppearance(DEFAULT_APPEARANCE, pending, saved)).toEqual({ ...saved, handle: "pro" });
+  });
+
+  it("keeps a panel color only with the panel finish", () => {
+    const base = { ...DEFAULT_APPEARANCE, finish: "panel" as const, panel_color: "#f4f2ec" };
+    // A color picked here, after another admin moved the appliance off the panel finish.
+    const pending = { ...base, panel_color: "#9caf88" };
+    const saved = { ...DEFAULT_APPEARANCE, finish: "black" as const };
+    expect(rebaseAppearance(base, pending, saved)).toMatchObject({ finish: "black", panel_color: null });
+    // Another admin's color stays when the finish and color weren't touched here.
+    const recolored = { ...base, panel_color: "#5b3a29" };
+    expect(rebaseAppearance(base, { ...base, handle: "pro" }, recolored)).toMatchObject({
+      finish: "panel",
+      panel_color: "#5b3a29",
+      handle: "pro",
+    });
+  });
+});
 
 describe("appearanceChanges", () => {
   it("sends only the fields that changed", () => {

@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -63,6 +64,22 @@ def entity_names() -> dict[str, dict[str, str]]:
 def translated(language: str) -> dict:
     name = "strings.json" if language is None else f"translations/{language}.json"
     return json.loads((INTEGRATION / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "language", [None, *(path.stem for path in (INTEGRATION / "translations").glob("*.json"))]
+)
+def test_every_reason_a_flow_can_end_with_has_its_string(language):
+    """Including Home Assistant's own, as when a second sign-in finds the account mid-setup."""
+    source = (INTEGRATION / "config_flow.py").read_text(encoding="utf-8")
+    reasons = set(re.findall(r'async_abort\(reason="(\w+)"\)', source))
+    strings = translated(language)
+    # `async_set_unique_id` ends a flow whose account another one is setting up.
+    assert reasons | {"already_in_progress"} <= {
+        *strings["config"]["abort"],
+        *strings["options"]["abort"],
+    }
+    assert {"already_configured", "already_in_progress"} <= strings["config"]["abort"].keys()
 
 
 def test_every_entity_name_has_its_string():
@@ -164,6 +181,41 @@ async def test_appliance_missing_from_the_account_raises_a_repair(hass, cloud_ap
     client.appliances.return_value = []
     assert await reload() is not None
     await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+
+
+@pytest.mark.parametrize("cloud_appliance", [FRIDGE], indirect=True)
+async def test_removed_appliance_repair_goes_once_nothing_needs_it(hass, cloud_appliance):
+    entry, client = cloud_appliance.entry, cloud_appliance.client
+    issues = ir.async_get(hass)
+    issue_id = removed_appliance_issue(entry.entry_id, "appliance")
+
+    async def removed_from_the_account():
+        client.appliances.return_value = []
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert issues.async_get_issue(DOMAIN, issue_id) is not None
+
+    # Back on the account: opening Configure reads the account, even if nothing changes.
+    await removed_from_the_account()
+    client.appliances.return_value = [Appliance("appliance", "Kitchen", "F")]
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+    hass.config_entries.options.async_abort(flow["flow_id"])
+
+    # Deselected, as the repair suggests, which leaves nothing selected.
+    await removed_from_the_account()
+    flow = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(flow["flow_id"], {"device_ids": []})
+    await hass.async_block_till_done()
+    assert entry.options["devices"] == {}
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+
+    # Disabled, when nothing reads the account.
+    hass.config_entries.async_update_entry(entry, options={})
+    await removed_from_the_account()
+    assert await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
     await hass.async_block_till_done()
     assert issues.async_get_issue(DOMAIN, issue_id) is None
 
@@ -326,6 +378,7 @@ async def test_alert_subscriptions_sub_zero_refuses_raise_a_repair(
 
     monkeypatch.setattr("custom_components.subzero.fcm.PushClient", FakePush)
     monkeypatch.setattr("custom_components.subzero.fcm.RETRY_INTERVAL", 0.01)
+    monkeypatch.setattr("custom_components.subzero.fcm.REFRESH_INTERVAL", 0.01)
     monkeypatch.setattr("custom_components.subzero.fcm.HEALTH_CHECK_INTERVAL", 0.01)
     monkeypatch.setattr(manager, "_sync", sync)
     manager._task = asyncio.create_task(manager._run())
@@ -350,6 +403,21 @@ async def test_disabling_the_integration_clears_the_firebase_repair(hass, cloud_
     assert issues.async_get_issue(DOMAIN, issue_id) is not None
     await hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
     await hass.async_block_till_done()
+    assert issues.async_get_issue(DOMAIN, issue_id) is None
+
+
+@pytest.mark.parametrize("cloud_appliance", [FRIDGE], indirect=True)
+async def test_firebase_repair_goes_once_alerts_work_after_a_reload(hass, cloud_appliance):
+    """The reloaded entry counts failures from zero, but the repair is still the entry's."""
+    entry = cloud_appliance.entry
+    issues = ir.async_get(hass)
+    issue_id = firebase_alerts_issue(entry.entry_id)
+    for _ in range(FAILURES_BEFORE_REPAIR):
+        entry.runtime_data.alerts._attempt_failed()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert issues.async_get_issue(DOMAIN, issue_id) is not None
+    entry.runtime_data.alerts._attempt_succeeded()
     assert issues.async_get_issue(DOMAIN, issue_id) is None
 
 
