@@ -5,6 +5,7 @@ import copy
 import logging
 import re
 import secrets
+import ssl
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -92,6 +93,16 @@ class PushClient(FcmPushClient):
     acknowledged, and the server sends the message again on every reconnect.
     The fixes are sdb9696/firebase-messaging pull requests 37 and 43.
     """
+
+    @staticmethod
+    async def _open_connection(
+        host: str, port: int, ssl_context: ssl.SSLContext
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        # Firebase leaves a TLS close unanswered, and asyncio waits 30 s for the answer
+        # by default, which held up every stop and reload. As in orienw/ha-subzero 0.9.3.
+        return await asyncio.open_connection(
+            host=host, port=port, ssl=ssl_context, ssl_shutdown_timeout=1
+        )
 
     def _handle_data_message(self, msg) -> None:
         try:

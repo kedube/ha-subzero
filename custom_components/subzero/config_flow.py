@@ -205,6 +205,8 @@ class SubZeroConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     try:
                         if login.captcha_required:
                             await login.get_captcha_challenge()
+                    except LoginRateLimited:
+                        errors["base"] = "rate_limited"
                     except LoginError, aiohttp.ClientError, TimeoutError:
                         errors["base"] = "cannot_connect"
                     else:
@@ -263,10 +265,8 @@ class SubZeroConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await login.request_mfa_verification(auth_type=auth_type, captcha_code=captcha_code)
             except InvalidCaptcha:
                 errors["base"] = "invalid_captcha"
-                try:
-                    await login.get_captcha_challenge()
-                except LoginError, aiohttp.ClientError, TimeoutError:
-                    errors["base"] = "cannot_connect"
+                # A new one is fetched below.
+                login.captcha_image = ""
             except LoginRateLimited, RateLimited:
                 errors["base"] = "rate_limited"
             except InvalidAuth:
@@ -289,6 +289,8 @@ class SubZeroConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if show_captcha and not login.captcha_image and errors.get("base") != "cannot_connect":
             try:
                 await login.get_captcha_challenge()
+            except LoginRateLimited:
+                errors["base"] = "rate_limited"
             except LoginError, aiohttp.ClientError, TimeoutError:
                 errors["base"] = "cannot_connect"
 

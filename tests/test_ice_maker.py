@@ -131,6 +131,18 @@ async def test_delay_rejection_does_not_change_reported_state(hass, cloud_applia
     cloud_appliance.client.exit_ice_delay.assert_not_called()
 
 
+@pytest.mark.parametrize("status", [401, 403])
+async def test_delay_refused_with_a_renewed_token_reads_no_status(hass, cloud_appliance, status):
+    """A refused command wasn't applied, so there's nothing for a status read to find."""
+    cloud_appliance.client.set_ice_delay.side_effect = ApiError(
+        f"Sub-Zero refused the request (HTTP {status}).", status=status
+    )
+    reads = cloud_appliance.client.state.await_count
+    with pytest.raises(HomeAssistantError, match=f"HTTP {status}"):
+        await cloud_appliance.coordinator.async_set_ice_delay(3600)
+    assert cloud_appliance.client.state.await_count == reads
+
+
 @pytest.mark.parametrize("error", [None, ApiError("Sub-Zero returned HTTP 503.")])
 async def test_ending_delay_refreshes_after_acknowledgment_or_command_error(
     hass, cloud_appliance, error

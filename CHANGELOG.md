@@ -2,6 +2,30 @@
 
 Versions have two decimal places and go up by 0.01: 1.00, 1.01, up to 1.99, then 2.00.
 
+## Unreleased
+
+### Changed
+
+- **Active faults refreshes a few seconds after a fault or service-required alert, or a change in Service required,** as well as every 30 minutes. A new fault could take up to 30 minutes to show. Alerts close together share one refresh. With **Enable polling for changes** off, it doesn't refresh on its own. For a fault's details in an automation, trigger on **Active faults** rather than the event, which fires first. As in orienw/ha-subzero 0.9.4.
+
+### Fixed
+
+- **A request Sub-Zero refuses with HTTP 401 no longer asks you to sign in again** when a renewed sign-in token is refused too. Signing in again gives the same kind of token, so it couldn't help, and since your password isn't saved, everything stopped until you did. Now only that request fails, such as a status read, a control, or the Active faults check, and only a refused renewal asks you to sign in. 1.14 did this for HTTP 403. As in orienw/ha-subzero 0.9.2.
+- **A control refused even with a renewed sign-in token fails at once.** One refused with HTTP 403 was sent twice more, each time renewing the token and reading the appliance's status. Within a minute of a renewal, a refused request no longer renews the token again.
+- **Live updates keep working if Sub-Zero moves its live-update service to another Azure host.** Only today's host was accepted, so any other would have stopped live updates with "unexpected notification endpoint" until the integration was updated. Any host under `service.signalr.net` is now accepted. As in orienw/ha-subzero 0.9.4.
+- **Signing in says to wait whenever Sub-Zero limits sign-in requests,** such as at the email and password form or the CAPTCHA. Except during phone verification, it said it couldn't connect. As in orienw/ha-subzero 0.9.4.
+- **Reloading with Firebase appliance alerts on no longer takes 30 seconds longer.** Firebase doesn't answer the close of its connection, and each stop waited 30 seconds for it: saving Configure, signing in again, or turning the alerts off. As in orienw/ha-subzero 0.9.3.
+
+### Diagnostics
+
+- **An appliance that comes back through the live connection logs `<appliance> is available again`** at info level. Only a status read that ended an outage was logged, as Home Assistant's "Fetching … data recovered".
+- Turning on debug logging from the integration's page also logs the Firebase library, `firebase_messaging`.
+
+### Development
+
+- CI tests Home Assistant 2026.12.1 instead of 2026.11.3, and installs each version with Home Assistant's own package constraints.
+- The Release workflow no longer replaces the zip of a published release, which people may have installed. Only a draft's or a prerelease's is replaced; for a published release that has one, the upload fails.
+
 ## 1.16
 
 ### Changed

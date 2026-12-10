@@ -290,6 +290,27 @@ async def test_bad_login_responses_report_connection_failure(
     assert type(error.value) is auth.LoginError
 
 
+@pytest.mark.parametrize(
+    ("path", "body", "status"),
+    [
+        ("/authorize", "Too many requests", 429),
+        ("/policy/SelfAsserted", "Too many requests", 429),
+        ("/policy/SelfAsserted", '{"status": "429"}', 200),
+        ("/policy/SelfAsserted", '{"status": 429}', 200),
+        ("/policy/api/CombinedSigninAndSignup/confirmed", "Too many requests", 429),
+        ("/token", "Too many requests", 429),
+    ],
+)
+async def test_a_rate_limit_at_any_sign_in_step_says_to_wait(
+    login_server, login_client, path, body, status
+):
+    """Each step can be limited, not only phone verification, as orienw/ha-subzero found."""
+    login_server.update(response_path=path, response_body=body, response_status=status)
+    with pytest.raises(auth.LoginRateLimited, match="limited sign-in requests"):
+        await login_client.login("owner@example.test", "test-only-password")
+    assert not login_server["exchanged"]
+
+
 async def test_phonefactor_sms_login_with_captcha(login_server, login_client):
     login_server["failure"] = "phonefactor"
     with pytest.raises(auth.LoginChallenge):
@@ -551,7 +572,7 @@ async def test_captcha_answers(login_server, login_client):
 @pytest.mark.parametrize(
     ("status", "exception", "message"),
     [
-        ("429", auth.LoginRateLimited, "rate-limited"),
+        ("429", auth.LoginRateLimited, "limited sign-in requests"),
         ("448", auth.LoginError, "unreachable"),
         ("500", auth.LoginError, "could not start phone verification"),
     ],
@@ -565,6 +586,25 @@ async def test_phone_verification_that_cannot_start(
         await login_client.request_mfa_verification("onewaysms")
     assert type(error.value) is exception
     assert login_client.mfa_requested_at is None
+
+
+@pytest.mark.parametrize(
+    ("body", "status"), [("Too many requests", 429), ('{"status": "429"}', 200)]
+)
+async def test_a_rate_limited_captcha_says_to_wait(login_server, login_client, body, status):
+    await reach_phone_verification(login_server, login_client)
+    answer(login_server, CAPTCHA + "/GetChallenge", body, status)
+    with pytest.raises(auth.LoginRateLimited):
+        await login_client.get_captcha_challenge()
+    assert login_client.captcha_image == ""
+
+
+async def test_a_rate_limited_call_poll_says_to_wait(login_server, login_client):
+    await reach_phone_verification(login_server, login_client, captcha=False)
+    await login_client.request_mfa_verification("dialphone")
+    login_server["call_poll_statuses"] = ["449", "429"]
+    with pytest.raises(auth.LoginRateLimited):
+        await login_client.poll_mfa_call()
 
 
 @pytest.mark.parametrize(

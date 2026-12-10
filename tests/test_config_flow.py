@@ -279,6 +279,60 @@ async def test_mfa_wrong_captcha_and_solved_captcha_hides_image(hass):
         assert result["description_placeholders"]["captcha_image"] == ""
 
 
+async def test_a_rate_limited_captcha_at_sign_in_says_to_wait(hass):
+    with (
+        patch(
+            "custom_components.subzero.config_flow.SubZeroLogin.login",
+            autospec=True,
+            side_effect=_phonefactor_login(),
+        ),
+        patch(
+            "custom_components.subzero.config_flow.SubZeroLogin.get_captcha_challenge",
+            side_effect=LoginRateLimited("Too many requests"),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "user"}, data=CREDENTIALS
+        )
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "rate_limited"}
+
+
+async def test_a_rate_limited_captcha_after_a_wrong_answer_says_to_wait(hass):
+    loaded = _captcha_loader(CAPTCHA_IMAGE)
+
+    async def get_captcha(self):
+        if get.await_count > 1:
+            raise LoginRateLimited("Too many requests")
+        return await loaded(self)
+
+    with (
+        patch(
+            "custom_components.subzero.config_flow.SubZeroLogin.login",
+            autospec=True,
+            side_effect=_phonefactor_login(),
+        ),
+        patch(
+            "custom_components.subzero.config_flow.SubZeroLogin.get_captcha_challenge",
+            autospec=True,
+            side_effect=get_captcha,
+        ) as get,
+        patch(
+            "custom_components.subzero.config_flow.SubZeroLogin.request_mfa_verification",
+            side_effect=InvalidCaptcha("Wrong answer"),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "user"}, data=CREDENTIALS
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"captcha": "WRONG", "method": "onewaysms"}
+        )
+    assert get.await_count == 2
+    assert result["step_id"] == "mfa_challenge"
+    assert result["errors"] == {"base": "rate_limited"}
+
+
 async def test_mfa_phone_call_progress_and_timeout(hass, tokens):
     call_attempt = 0
 

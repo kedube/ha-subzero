@@ -1336,6 +1336,26 @@ async def test_failed_timer_dismiss_is_not_success(hass, appliances, domain, ser
     assert appliances.client.set_property.await_count == 3
 
 
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_command_refused_with_a_renewed_token_fails_at_once(hass, appliances, status):
+    """A resend or a status read can't change a refusal of a fresh token."""
+    appliances.client.set_property.side_effect = ApiError(
+        f"Sub-Zero refused the request (HTTP {status}).", status=status
+    )
+    await appliances.update("fridge", {"internal_dispenser_enabled": False})
+    reads = appliances.client.state.await_count
+    with pytest.raises(HomeAssistantError, match=f"HTTP {status}"):
+        await hass.services.async_call(
+            "switch",
+            "turn_on",
+            {"entity_id": "switch.fridge_internal_water_dispenser"},
+            blocking=True,
+        )
+    assert appliances.client.set_property.await_count == 1
+    assert appliances.client.state.await_count == reads
+    assert not hass.config_entries.flow.async_progress()
+
+
 async def hang(device_id, key, value):
     await asyncio.Event().wait()
 
@@ -2600,6 +2620,54 @@ async def test_device_diagnostics_select_only_the_requested_appliance(hass, appl
     assert result["state"]["appliance_model"] == "DO30PM"
     assert "DW2450WS" not in json.dumps(result)
     assert appliances.client.state.await_count == 3
+
+
+def fire_soon(hass, freezer):
+    freezer.tick(10)
+    async_fire_time_changed(hass, dt_util.utcnow())
+
+
+@pytest.mark.parametrize("code", [105, 217, 305, 400])
+async def test_active_faults_are_read_once_soon_after_fault_alerts(hass, freezer, appliances, code):
+    faults = appliances.client.appliance_faults
+    faults.reset_mock()
+    created = dt_util.utcnow().isoformat()
+    faults.return_value = [ApplianceFault("TEST", 1, True, created, None)]
+    alert = {"notif_type": code, "notif_seq": 1, "timestamp": created}
+    await appliances.update("fridge", {"notifs": [alert, {**alert, "notif_seq": 2}]})
+    faults.assert_not_awaited()
+    fire_soon(hass, freezer)
+    await hass.async_block_till_done()
+    faults.assert_awaited_once_with("fridge")
+    assert hass.states.get("sensor.fridge_active_faults").state == "1"
+
+    # A door alert, or one already seen, doesn't.
+    await appliances.update("fridge", {"notifs": [alert, {**alert, "notif_type": 101}]})
+    fire_soon(hass, freezer)
+    await hass.async_block_till_done()
+    faults.assert_awaited_once_with("fridge")
+
+
+@pytest.mark.parametrize("polling", [True, False])
+async def test_active_faults_are_read_soon_after_service_required_changes(
+    hass, freezer, appliances, polling
+):
+    faults = appliances.client.appliance_faults
+    await appliances.update("dishwasher", {"service_required": False})
+    faults.reset_mock()
+    if not polling:
+        hass.config_entries.async_update_entry(appliances.entry, pref_disable_polling=True)
+        await hass.async_block_till_done()
+    coordinator = appliances.entry.runtime_data.coordinators["dishwasher"]
+    for required, reads in ((True, 1), (True, 1), (False, 2)):
+        # Pushed or read.
+        await appliances.update("dishwasher", {"service_required": required})
+        fire_soon(hass, freezer)
+        await hass.async_block_till_done()
+        await coordinator.async_refresh()
+        fire_soon(hass, freezer)
+        await hass.async_block_till_done()
+        assert faults.await_args_list == ([call("dishwasher")] * reads if polling else [])
 
 
 async def test_active_faults_sensor_counts_active_records_and_caches_metadata(hass, appliances):

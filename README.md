@@ -121,7 +121,7 @@ Things that apply to every appliance:
 
 - **Temperatures** work in Celsius and Fahrenheit. Home Assistant shows temperatures and accepts setpoints in your preferred unit. Appliances take setpoints in whole degrees Fahrenheit, and ovens in 5 °F steps, so a setpoint in Celsius is rounded to the nearest one the appliance takes. In Celsius, setpoints step by 0.5 °C, or 2.5 °C for ovens, so each step reaches the next setpoint the appliance takes.
 - **Sabbath mode** blocks every change except turning it off, as the appliance does. While it's on, climate entities, setpoints, switches, buttons, and selects are unavailable. The **Mode** control stays available, so choosing **Normal** (or **Off** on a dishwasher) turns Sabbath mode off. Sensors keep reporting.
-- **Active faults** shows the number of active faults, with their codes, severity, and any title and resolution steps Sub-Zero provides. It refreshes every 30 minutes. Faults are cleared at the appliance. The history keeps the count, not the fault details.
+- **Active faults** shows the number of active faults, with their codes, severity, and any title and resolution steps Sub-Zero provides. It refreshes every 30 minutes, and a few seconds after a fault or service-required alert or a change in **Service required**. Faults are cleared at the appliance. The history keeps the count, not the fault details.
 - **Statistics.** Display temperatures, oven and probe temperatures, filter life remaining, and Wi-Fi signal keep long-term statistics, so their graphs go back further than the recorder's history.
 - **Times** keep the offset the appliance reports. A time without an offset is read in the appliance clock's time zone, learned from the clock time it pushes, or in Home Assistant's time zone until it has pushed one.
 
@@ -266,6 +266,8 @@ actions:
 
 An alert about a door left open can arrive after the door has closed, so check the door sensor rather than assume it's still open.
 
+For a fault's code, description, or resolution steps, trigger on the **Active faults** sensor, such as when its count goes up, rather than on the event. A fault or service-required event fires before the refresh of **Active faults** that follows it.
+
 ### Firebase appliance alerts
 
 Appliances report events over their live update connection. Turning on **Firebase appliance alerts** adds a second source: the Firebase alerts Sub-Zero sends to the phone app, such as a door left open. Both arrive through the same event entity, and each event fires once, whichever source reports it first.
@@ -328,7 +330,7 @@ Appliances that are busy sending updates need no checks, since each update shows
 
 **The check intervals are fixed**, as Home Assistant's guidelines ask of integrations. For checks on another schedule, turn off **Enable polling for changes** and run the Refresh action from an automation.
 
-**Turning off Enable polling for changes** stops the follow-up checks, the open-door checks, the shared connection check, the status reads while the connection is down, and the 30-minute fault refresh. A new event still gets its one check.
+**Turning off Enable polling for changes** stops the follow-up checks, the open-door checks, the shared connection check, the status reads while the connection is down, and the fault refreshes. A new event still gets its one check.
 
 **Controls are confirmed from the appliance.** After a change, the integration waits for the appliance to report the new value, trying up to three times, eight seconds each. If the appliance still doesn't report it, the change fails with the last error the cloud gave. Changes the app makes in a fixed order, such as an oven start or an ice mode change, are sent in that order.
 
@@ -365,7 +367,7 @@ Each appliance's download shows its state, how the panel draws it (the layout re
 
 **Repairs.** Home Assistant raises a repair when an appliance you selected is no longer on your Sub-Zero account, which is why it stopped reporting, and when Firebase appliance alerts fail several times in a row: Home Assistant can't connect to Firebase, or Sub-Zero refuses the alert subscriptions. Each says what to do and clears itself once the cause is gone. The Firebase repair also clears when you turn the alerts off or disable the integration.
 
-**Debug logging.** Turn on debug logging for `custom_components.subzero` to record connection attempts, message types, state changes, door changes that updates missed, and checks and reconnects. Logged values leave out network identifiers.
+**Debug logging.** Turn on debug logging for `custom_components.subzero` to record connection attempts, message types, state changes, door changes that updates missed, and checks and reconnects. Logged values leave out network identifiers. Turning it on from the integration's page also logs the Firebase library, `firebase_messaging`, for Firebase appliance alerts.
 
 ## Compatibility
 

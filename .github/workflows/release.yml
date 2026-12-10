@@ -147,8 +147,12 @@ jobs:
       # its betas.
       - name: Publish the release
         run: |
-          if gh release view "$VERSION" > /dev/null 2>&1; then
-            gh release upload "$VERSION" ha_subzero.zip --clobber
+          # Only a draft or prerelease's zip is replaced. A published release's may
+          # already be installed, so a different zip under its version would be
+          # wrong, and the upload fails if it has one.
+          if clobber=$(gh release view "$VERSION" --json isDraft,isPrerelease \
+            --jq '.isDraft or .isPrerelease' 2> /dev/null); then
+            gh release upload "$VERSION" ha_subzero.zip --clobber="$clobber"
             exit 0
           fi
           python .github/scripts/release.py changelog "$VERSION" --notes notes.md

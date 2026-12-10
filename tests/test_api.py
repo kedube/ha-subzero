@@ -26,7 +26,11 @@ from custom_components.subzero.const import (
 )
 from custom_components.subzero.controls import supports_control
 
+from .common import allow_signalr_server
 from .conftest import make_tokens
+
+# The live-update service host negotiateUser gives today.
+SIGNALR = "https://sznacasigprod.service.signalr.net"
 
 
 def notification(
@@ -242,6 +246,8 @@ async def api_server(aiohttp_server, monkeypatch, socket_enabled):
         behavior["refreshes"] += 1
         data = await request.post()
         assert data["grant_type"] == "refresh_token"
+        if "refresh_status" in behavior:
+            return web.json_response({}, status=behavior["refresh_status"])
         renewed = make_tokens(behavior["user_id"], refresh_token="rotated-refresh", expires_in=7200)
         # Like B2C, the lifetimes also come relative to now.
         renewed["expires_in"] = 7200
@@ -355,12 +361,15 @@ async def test_refresh_rejects_changed_account(api_server):
 async def test_unauthorized_request_refreshes_then_retries_once(
     api_server, tokens, reject_refreshed
 ):
+    """Only a refused renewal needs a new sign-in, which a fresh token refused can't fix."""
     api_server.update(status=401, reject_refreshed=reject_refreshed)
     async with aiohttp.ClientSession() as session:
         client = api.SubZeroClient(session, "test-key", tokens)
         if reject_refreshed:
-            with pytest.raises(InvalidAuth):
+            with pytest.raises(api.ApiError) as raised:
                 await client.appliances()
+            assert raised.value.status == 401
+            assert not isinstance(raised.value, InvalidAuth)
         else:
             appliances = await client.appliances()
             assert appliances == [api.Appliance("test-fridge", "Kitchen", "F")]
@@ -368,6 +377,38 @@ async def test_unauthorized_request_refreshes_then_retries_once(
     assert api_server["refreshes"] == 1
     assert len(api_server["requests"]) == 2
     assert api_server["requests"][0] != api_server["requests"][1]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_refusal_soon_after_a_renewal_does_not_renew_again(
+    api_server, tokens, monkeypatch, status
+):
+    """Each refused request renewed the token, though a fresh one had just been refused."""
+    now = [1000.0]
+    monkeypatch.setattr(api, "time", SimpleNamespace(time=time.time, monotonic=lambda: now[0]))
+    api_server.update(status=status, reject_refreshed=True)
+    async with aiohttp.ClientSession() as session:
+        client = api.SubZeroClient(session, "test-key", tokens)
+        for _ in range(3):
+            with pytest.raises(api.ApiError) as raised:
+                await client.appliances()
+            assert raised.value.status == status
+            assert not isinstance(raised.value, InvalidAuth)
+        assert api_server["refreshes"] == 1
+        assert len(api_server["requests"]) == 4
+        now[0] += api.REFUSED_RENEWAL_INTERVAL
+        with pytest.raises(api.ApiError):
+            await client.appliances()
+    assert api_server["refreshes"] == 2
+
+
+async def test_a_refused_token_renewal_still_needs_a_new_sign_in(api_server, tokens):
+    api_server.update(status=401, refresh_status=400)
+    async with aiohttp.ClientSession() as session:
+        client = api.SubZeroClient(session, "test-key", tokens)
+        with pytest.raises(InvalidAuth):
+            await client.appliances()
+    assert len(api_server["requests"]) == 1
 
 
 async def test_stale_unauthorized_reply_reuses_refreshed_token(api_server, tokens):
@@ -386,7 +427,7 @@ async def test_stale_unauthorized_reply_reuses_refreshed_token(api_server, token
                     if len(calls) == 1:
                         first_started.set()
                         await release_first.wait()
-                    raise InvalidAuth("Expired")
+                    raise api.Refused("Expired", status=401)
             return await request(method, url, **kwargs)
 
         client._json = delayed_request
@@ -467,9 +508,67 @@ def test_rate_limits_are_kept_per_api():
     assert api.rate_limit_scope(base / "fault-notifications/v1/notifications/device/x") == (
         "fault-notifications"
     )
-    signalr = URL(api.SIGNALR_ORIGIN + "/client/negotiate?hub=x")
+    signalr = URL(SIGNALR + "/client/negotiate?hub=x")
     assert api.rate_limit_scope(signalr) == "signalr"
+    assert api.rate_limit_scope(URL("https://another.service.signalr.net/client/")) == "signalr"
     assert api.rate_limit_scope(URL(TOKEN_URL)) == "sign-in"
+
+
+SIGNALR_HOSTS = [
+    ("https://sznacasigprod.service.signalr.net/client/?hub=x", True),
+    ("https://another.service.signalr.net/client/", True),
+    ("https://another.service.signalr.net:443/client/", True),
+    ("https://ANOTHER.Service.SignalR.net/client/", True),
+    ("http://another.service.signalr.net/client/", False),
+    ("https://another.service.signalr.net:8443/client/", False),
+    ("https://user@another.service.signalr.net/client/", False),
+    ("https://:password@another.service.signalr.net/client/", False),
+    ("https://service.signalr.net/client/", False),
+    ("https://.service.signalr.net/client/", False),
+    ("https://one.two.service.signalr.net/client/", False),
+    ("https://another.service.signalr.net.example.test/client/", False),
+    ("https://another.signalr.net/client/", False),
+    ("/client/", False),
+]
+
+
+@pytest.mark.parametrize(("url", "accepted"), SIGNALR_HOSTS)
+def test_any_azure_signalr_host_is_the_live_update_service(url, accepted):
+    assert api.is_signalr_endpoint(url) is accepted
+
+
+@pytest.mark.parametrize(("url", "accepted"), SIGNALR_HOSTS)
+async def test_negotiate_user_may_name_another_signalr_host(tokens, url, accepted):
+    """Sub-Zero could move its live-update service to another instance of Azure's."""
+    session = MagicMock()
+    session.ws_connect.side_effect = aiohttp.ClientError
+    client = api.SubZeroClient(session, "test-key", tokens)
+    client._request = AsyncMock(return_value={"url": url, "accessToken": "test-signalr"})
+    client._json = AsyncMock(return_value={"connectionToken": "test-connection"})
+    if not accepted:
+        with pytest.raises(api.ApiError, match="unexpected notification endpoint"):
+            await client._connect()
+        client._json.assert_not_awaited()
+        return
+    with pytest.raises(api.ApiError, match="maintain Sub-Zero's notification connection"):
+        await client._connect()
+    negotiate = client._json.await_args.args[1]
+    assert negotiate.host == URL(url).host
+    assert negotiate.path == "/client/negotiate"
+    assert session.ws_connect.call_args.args[0].host == URL(url).host
+
+
+@pytest.mark.parametrize(("url", "full"), [*SIGNALR_HOSTS[:4], (api.API_BASE + "/x", False)])
+async def test_a_full_live_update_service_is_recognized_on_any_of_its_hosts(tokens, url, full):
+    session = MagicMock()
+    response = session.request.return_value.__aenter__.return_value
+    response.status = 429
+    response.headers = {}
+    response.text = AsyncMock(return_value="Connection count reaches limit.")
+    client = api.SubZeroClient(session, "test-key", tokens)
+    with pytest.raises(api.RateLimited) as raised:
+        await client._json("POST", url, name="SignalR negotiate")
+    assert isinstance(raised.value, api.ConnectionLimitReached) is full
 
 
 def test_request_counts_cover_the_last_hour():
@@ -634,7 +733,7 @@ async def test_single_signalr_connection_routes_multiple_appliances(
     server = await aiohttp_server(app)
     origin = str(server.make_url("/")).rstrip("/")
     monkeypatch.setattr(api, "API_BASE", origin)
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", origin)
+    allow_signalr_server(monkeypatch, origin)
     monkeypatch.setattr(api, "PING_INTERVAL", 0.01)
     monkeypatch.setattr(api, "RECONNECT_DELAY", 0.2)
     monkeypatch.setattr("random.uniform", lambda *_: 0)
@@ -717,7 +816,7 @@ async def test_stream_surfaces_channel_errors_without_leaking_tasks(tokens, erro
     session.ws_connect.return_value.__aenter__.return_value = socket
     client = api.SubZeroClient(session, "test-key", tokens)
     client._request = AsyncMock(
-        return_value={"url": api.SIGNALR_ORIGIN + "/client/", "accessToken": "test-signalr"}
+        return_value={"url": SIGNALR + "/client/", "accessToken": "test-signalr"}
     )
     client._json = AsyncMock(return_value={"connectionToken": "test-connection"})
     client.open_channel = open_channel
@@ -761,7 +860,7 @@ def mocked_stream(tokens, open_channel, devices, frames=()):
     session.ws_connect.return_value.__aenter__.return_value = socket
     client = api.SubZeroClient(session, "test-key", tokens)
     client._request = AsyncMock(
-        return_value={"url": api.SIGNALR_ORIGIN + "/client/", "accessToken": "test-signalr"}
+        return_value={"url": SIGNALR + "/client/", "accessToken": "test-signalr"}
     )
     client._json = AsyncMock(return_value={"connectionToken": "test-connection"})
     client.open_channel = open_channel
@@ -857,7 +956,7 @@ async def test_connection_that_never_opens_times_out(tokens, monkeypatch):
     session.ws_connect.return_value.__aenter__.side_effect = connect
     client = api.SubZeroClient(session, "test-key", tokens)
     client._request = AsyncMock(
-        return_value={"url": api.SIGNALR_ORIGIN + "/client/", "accessToken": "test-signalr"}
+        return_value={"url": SIGNALR + "/client/", "accessToken": "test-signalr"}
     )
     client._json = AsyncMock(return_value={"connectionToken": "test-connection"})
     stream = client.watch(["test-fridge"])
@@ -1235,7 +1334,7 @@ async def test_live_signalr_socket_is_renewed_before_token_expiry(
     server = await aiohttp_server(app)
     origin = str(server.make_url("/")).rstrip("/")
     monkeypatch.setattr(api, "API_BASE", origin)
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", origin)
+    allow_signalr_server(monkeypatch, origin)
     monkeypatch.setattr(api, "PING_INTERVAL", 0.01)
     monkeypatch.setattr(api, "notification_lifetime", lambda _: 0.35)
     client = api.SubZeroClient(async_get_clientsession(hass), "test-key", make_tokens(user_id))
@@ -1302,7 +1401,7 @@ async def test_requested_renewal_replaces_the_signalr_socket(
     server = await aiohttp_server(app)
     origin = str(server.make_url("/")).rstrip("/")
     monkeypatch.setattr(api, "API_BASE", origin)
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", origin)
+    allow_signalr_server(monkeypatch, origin)
     monkeypatch.setattr(api, "PING_INTERVAL", 0.01)
     client = api.SubZeroClient(async_get_clientsession(hass), "test-key", make_tokens())
     stream = client.watch(["test-fridge"])
@@ -1364,7 +1463,7 @@ async def signalr_servers(aiohttp_server, monkeypatch, sockets, negotiate):
     signalr_server = await aiohttp_server(signalr)
     origin = str(signalr_server.make_url("/")).rstrip("/")
     monkeypatch.setattr(api, "API_BASE", str(subzero_server.make_url("/")).rstrip("/"))
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", origin)
+    allow_signalr_server(monkeypatch, origin)
     monkeypatch.setattr(api, "PING_INTERVAL", 0.01)
 
 
@@ -1562,16 +1661,15 @@ async def test_signalr_refusals_without_retry_after_wait_longer_each_time(
     app = web.Application()
     app.router.add_post("/client/negotiate", negotiate)
     server = await aiohttp_server(app)
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", str(server.make_url("/")).rstrip("/"))
+    origin = str(server.make_url("/")).rstrip("/")
+    allow_signalr_server(monkeypatch, origin)
     monkeypatch.setattr(api.random, "uniform", lambda low, high: low)
     async with aiohttp.ClientSession() as session:
         client = api.SubZeroClient(session, "test-key", tokens)
         for _ in range(5):
             client._holds.clear()
             with suppress(api.RateLimited):
-                await client._json(
-                    "POST", api.SIGNALR_ORIGIN + "/client/negotiate", name="SignalR negotiate"
-                )
+                await client._json("POST", origin + "/client/negotiate", name="SignalR negotiate")
     # Doubling from a minute, starting over after a success; Retry-After wins when sent.
     assert [limit["retry_after"] for limit in client.rate_limits] == [60, 120, 60, 30]
     assert [limit["retry_after_sent"] for limit in client.rate_limits] == [
@@ -1596,7 +1694,8 @@ async def test_a_full_signalr_service_is_retried_without_a_growing_wait(
     app = web.Application()
     app.router.add_post("/client/negotiate", negotiate)
     server = await aiohttp_server(app)
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", str(server.make_url("/")).rstrip("/"))
+    origin = str(server.make_url("/")).rstrip("/")
+    allow_signalr_server(monkeypatch, origin)
     monkeypatch.setattr(api.random, "uniform", lambda low, high: low)
     errors = []
     async with aiohttp.ClientSession() as session:
@@ -1604,15 +1703,11 @@ async def test_a_full_signalr_service_is_retried_without_a_growing_wait(
         for _ in range(4):
             client._holds.clear()
             with pytest.raises(api.RateLimited) as refused:
-                await client._json(
-                    "POST", api.SIGNALR_ORIGIN + "/client/negotiate", name="SignalR negotiate"
-                )
+                await client._json("POST", origin + "/client/negotiate", name="SignalR negotiate")
             errors.append(refused.value)
         # A request held back after it says the same.
         with pytest.raises(api.ConnectionLimitReached) as held:
-            await client._json(
-                "POST", api.SIGNALR_ORIGIN + "/client/negotiate", name="SignalR negotiate"
-            )
+            await client._json("POST", origin + "/client/negotiate", name="SignalR negotiate")
     assert [type(error) for error in errors] == [
         api.ConnectionLimitReached,
         api.ConnectionLimitReached,
@@ -1677,7 +1772,7 @@ async def notification_stream(hass, aiohttp_server, monkeypatch, socket_enabled,
     app.router.add_get("/client/", websocket)
     server = await aiohttp_server(app)
     origin = str(server.make_url("/")).rstrip("/")
-    monkeypatch.setattr(api, "SIGNALR_ORIGIN", origin)
+    allow_signalr_server(monkeypatch, origin)
     client = api.SubZeroClient(async_get_clientsession(hass), "test-key", tokens)
     client._request = AsyncMock(
         return_value={"url": origin + "/client/", "accessToken": "test-signalr"}

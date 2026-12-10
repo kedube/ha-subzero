@@ -40,7 +40,7 @@ The real appliances behind most [O] statements are a Sub-Zero CL4850SID refriger
 | Azure AD B2C, custom policy `B2C_1A_SIGNUP_SIGNIN` | `https://login.subzero-wolf.com/SubZeroB2CPrd.onmicrosoft.com/...` (`auth.py: POLICY_BASE`) | Account sign-in and OAuth tokens | yes [I][A] |
 | Azure API Management (APIM) | `https://prod.iot.subzero.com` (`api.py: API_BASE`) | REST API: appliance list, faults, push negotiation, direct methods | yes [I][A] |
 | IoT Hub direct methods, through APIM | `POST /consumerapp/device/{id}/directmethod/executeAPICmd` | Commands to an appliance, such as `get` and `set` | yes [I][A] |
-| Azure SignalR Service, hub `connectedappliances` | `https://<signalr-host>/client/?hub=connectedappliances` (`api.py: SIGNALR_ORIGIN`) | Live state and events from appliances | yes [I][A] |
+| Azure SignalR Service, hub `connectedappliances` | `https://<signalr-host>/client/?hub=connectedappliances` (`api.py: is_signalr_endpoint`) | Live state and events from appliances | yes [I][A] |
 | Firebase Cloud Messaging | Google | Phone alerts, such as a door left open | optional [I][A] |
 | Bluetooth LE | n/a | Setup, Wi-Fi provisioning, local control | no [A] |
 
@@ -54,7 +54,7 @@ Non-production app builds use `https://dev.iot.subzero.com` and `https://test.io
 4. **Open each appliance's channel**: the direct method `open_cloud_async`. The appliance pushes its full state, then each change. [I][A][O] Messages reach every connection on the account (§5.8), so an appliance can push a change before its turn comes. Its channel then counts as open (`ChannelOpened`), and it isn't opened. [I]
 5. **Read what's missing**: the appliances that haven't pushed their state within 16 s are read with the `get` direct method, all at once (`coordinator.py: INITIAL_STATE_TIMEOUT`). [I]
 6. **Write**: the direct method `set`, one property at a time, each confirmed from the appliance's reported state (§10.4). [I]
-7. **Keep it current**: renew the connection at least every 50 minutes, check channels after events and while a door is open (§13), refresh faults every 30 minutes (§11), and optionally receive Firebase alerts (§6). [I]
+7. **Keep it current**: renew the connection at least every 50 minutes, check channels after events and while a door is open (§13), refresh faults every 30 minutes and after fault alerts (§11), and optionally receive Firebase alerts (§6). [I]
 
 ## 2. Sign-in
 
@@ -107,6 +107,8 @@ B2C's background requests go to `LOGIN_ORIGIN + {hosts.tenant} + <path>?tx={tran
 
 Credentials: `POST /SelfAsserted` with the form `request_type=RESPONSE&signInName=<email>&password=<password>`. `{"status":"200"}` means accepted; anything else, wrong credentials. [I]
 
+At any step of signing in (a page, a form post, the CAPTCHA, verification, or the code exchange), HTTP 429 or a `status` of `429` means Sub-Zero is limiting sign-in requests (`LoginRateLimited`), and the dialog says to wait. orienw/ha-subzero 0.9.4 found these outside phone verification too. [I][?]
+
 ### 2.4 CAPTCHA
 
 The verification page may require a CAPTCHA before a code is sent: when `config.enableCaptchaChallenge` is `"true"`. [I]
@@ -139,7 +141,8 @@ The verification page defines `var UV_PHONE = {"PhoneNumbers":[{"Id":1,"MaskedNu
 
 **Refresh**: `POST TOKEN_URL` with the form `grant_type=refresh_token&client_id=…&refresh_token=…&scope=…` (`api.py: SubZeroClient.refresh`). [I]
 - It runs before any request once the stored expiry is less than 300 s away. The expiry is `expires_at` in the stored state. For a new token it's Home Assistant's time plus B2C's `id_token_expires_in` (`expires_in` without an ID token), or the bearer token's `exp` claim when neither is sent. The relative lifetime keeps a host clock that runs fast from refreshing before every request.
-- It also runs once after an API 401 or 403, and the request is retried with the new token. A 403 that the new token also gets is an error for that request (`ApiError` with status 403), not a reason to sign in again, since a new sign-in couldn't change it.
+- It also runs once after an API 401 or 403, and the request is retried with the new token. A 401 or 403 that the new token also gets is an error for that request (`Refused`, an `ApiError` with the status), not a reason to sign in again, since a new sign-in gives the same kind of token. Only a refused refresh asks for one, as in orienw/ha-subzero 0.9.2.
+- Within 60 s of a refresh (`REFUSED_RENEWAL_INTERVAL`), a refused request doesn't refresh again; it fails with its own error. A refresh that returns the same token doesn't retry the request.
 - A 400, 401, or 403 from the token endpoint, or a refresh that returns a different user ID, asks the user to sign in again.
 - A rotated refresh token is saved; an answer without one keeps the old one.
 - A saved sign-in without an ID token is refreshed once at startup to get one.
@@ -245,8 +248,7 @@ Both the HTTP status and the body matter (`api.py: SubZeroClient._json` with `ap
 | 2xx | A JSON object, possibly encoded as a string one or more times | Parsed, then checked (§4.3) |
 | 500 | `{"Message":"OK"}` or `{"message":"OK"}` | Success, no data. Whether the cloud really sends this is open (§16) |
 | 500 | Anything else, such as `{"Message":"Device offline"}` | Error |
-| 401 | n/a | Refresh the token and retry once, then ask to sign in again |
-| 403 | n/a | Refresh the token and retry once, then an error for that request |
+| 401 or 403 | n/a | Refresh the token and retry once, then an error for that request, which isn't sent again or followed by a `get` |
 | 429 | n/a | Rate limited (§12) |
 | other | n/a | Error |
 
@@ -303,7 +305,7 @@ Live state comes from Azure SignalR. The account opens one connection, and each 
 {"url": "https://<signalr-host>/client/?hub=connectedappliances", "accessToken": "<SignalR JWT>"}
 ```
 
-The integration requires the address's origin to equal `SIGNALR_ORIGIN` and `accessToken` to be a string. [I]
+The host has been `sznacasigprod.service.signalr.net`. The integration accepts any `<name>.service.signalr.net` over HTTPS on port 443, without user or password, so a move to another instance of Azure's service doesn't stop live updates, as in orienw/ha-subzero 0.9.4. `accessToken` must be a string. Any other answer is an unexpected notification endpoint (`api.py: is_signalr_endpoint`). [I]
 
 ### 5.2 SignalR negotiate
 
@@ -931,13 +933,13 @@ Each step is a separate `set`, awaited and confirmed before the next.
 The integration doesn't take an acknowledgement as proof; it confirms every write from the appliance's state (`coordinator.py: _async_set_property`). [I]
 - Writes to one appliance run one at a time. If a cancelled write left its outcome unknown, the next write reads the state first.
 - Each property gets up to 3 attempts. An attempt allows 8 s (`CONTROL_CONFIRM_TIMEOUT`) for the request and an update showing the value (`CONTROL_PUSH_TIMEOUT`, 5 s). Without that update, a `get` follows, which the deadline doesn't cut short.
-- A 429 or a sign-in error stops at once. Each retry checks the interlocks again.
+- A 429, a sign-in error, or a 401 or 403 with a refreshed token stops at once. Each retry checks the interlocks again.
 - Resending a value the appliance already reports succeeds only when the cloud acknowledges it.
 - The ice maker delay and `reset_air_filter` are followed by a `get`.
 
 ## 11. Faults
 
-**List**: `GET /fault-notifications/v1/notifications/device/{deviceId}`, every 30 minutes; 404 means none. [I] The app also treats 404 as none. [A]
+**List**: `GET /fault-notifications/v1/notifications/device/{deviceId}`, every 30 minutes, and 2 s after a service-required or fault alert (105, 217, 305, 400) or a change in `service_required`, with alerts close together sharing one read. Neither runs while Home Assistant's polling is off for the entry. 404 means none. [I] The app also treats 404 as none. [A]
 
 ```json
 [
@@ -969,7 +971,7 @@ Active faults come from this endpoint, not from the `active_faults` property, wh
 | 429 during a check's read | The read is skipped and the appliance keeps its state; updates continue | [I] |
 | 429 during setup | Setup is retried later (`ConfigEntryNotReady`) | [I] |
 | 429 while opening channels | On a new connection's first round of opens, the connection ends and the reconnect waits at least `Retry-After`. On a retry of a channel that already failed, the connection stays and the retry waits at least `Retry-After` | [I] |
-| 401 from APIM | Refresh the token and retry once, then ask to sign in again | [I] |
+| 401 from APIM | Refresh the token and retry once, then fail that request with `ApiError` (status 401), as for a 403 | [I] |
 | 401 or 403 from the SignalR service's negotiate | A connection error like any other: its token comes from `negotiateUser`, which the next attempt asks for again. During a renewal the current connection stays | [I] |
 | 403 from APIM | Refresh the token and retry once, then fail that request with `ApiError` (status 403). Which answer Sub-Zero gives for an appliance that left the account isn't known | [I][?] |
 | A pushed update that can't be applied | Logged and skipped; the connection and the other appliances carry on (`coordinator.py: SubZeroAccount._listen`) | [I] |

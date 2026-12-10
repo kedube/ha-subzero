@@ -20,6 +20,7 @@ from homeassistant.exceptions import (
     ServiceValidationError,
 )
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -48,7 +49,9 @@ from .const import (
     DEFAULT_SHOW_SIDEBAR_PANEL,
     DOMAIN,
     DOOR_KEYS,
+    FAULT_EVENT_CODES,
     FAULT_METADATA_APPLIES_TO_BY_SERIES,
+    FAULT_REFRESH_DELAY,
     ICE_DELAY_KEYS,
     KITCHEN_TIMERS,
     MAX_EVENT_HISTORY,
@@ -672,6 +675,9 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
     @callback
     def async_set_updated_data(self, data: dict) -> None:
         if not self.last_update_success:
+            # A status read that ends an outage logs "Fetching … data recovered", while
+            # pushed state that does logged nothing.
+            _LOGGER.info("%s is available again", self.device["name"])
             # State that returns after a gap can't show the oven stayed in Remote Ready.
             self.start_settings = {}
         super().async_set_updated_data(data)
@@ -1018,6 +1024,9 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
                         except RateLimited:
                             raise
                         except ApiError as error:
+                            if error.status in (401, 403):
+                                # Refused with a renewed token, so a resend would be too.
+                                raise
                             last_error = error
                         else:
                             acknowledged = True
@@ -1076,7 +1085,9 @@ class SubZeroCoordinator(DataUpdateCoordinator[dict]):
             except RateLimited as error:
                 raise HomeAssistantError(str(error)) from error
             except ApiError as error:
-                await self.async_refresh()
+                if error.status not in (401, 403):
+                    # It may have been applied though the answer was lost.
+                    await self.async_refresh()
                 raise HomeAssistantError(str(error)) from error
             await self.async_refresh()
 
@@ -1327,6 +1338,38 @@ class SubZeroFaultsCoordinator(DataUpdateCoordinator[list[ApplianceFault]]):
         self.client = client
         self.appliance = appliance
         self._metadata = metadata
+        self._service_required: bool | None = None
+        # Alerts that come together, such as a fault and its service-required alert,
+        # share one read.
+        self._refresh_soon = Debouncer(
+            hass,
+            _LOGGER,
+            cooldown=FAULT_REFRESH_DELAY,
+            immediate=False,
+            function=self._async_refresh_if_polling,
+        )
+        entry.async_on_unload(self._refresh_soon.async_shutdown)
+        entry.async_on_unload(appliance.async_add_event_listener(self._event_received))
+        entry.async_on_unload(appliance.async_add_listener(self._state_updated))
+
+    @callback
+    def _event_received(self, event: dict) -> None:
+        if event["code"] in FAULT_EVENT_CODES:
+            self._refresh_soon.async_schedule_call()
+
+    @callback
+    def _state_updated(self) -> None:
+        # Listeners also hear of an error before the first state.
+        required = (self.appliance.data or {}).get("service_required")
+        if isinstance(required, bool):
+            if self._service_required is not None and required != self._service_required:
+                self._refresh_soon.async_schedule_call()
+            self._service_required = required
+
+    async def _async_refresh_if_polling(self) -> None:
+        # Like the 30-minute refresh, which Home Assistant skips without polling.
+        if not self.config_entry.pref_disable_polling:
+            await self.async_refresh()
 
     def series_name(self) -> str | None:
         parts = appliance_type(self.appliance.data)

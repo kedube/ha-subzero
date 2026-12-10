@@ -33,7 +33,9 @@ from .const import (
 API_BASE = "https://prod.iot.subzero.com"
 # The API that appliance commands, opening update channels among them, go to.
 APPLIANCE_API = "consumerapp"
-SIGNALR_ORIGIN = "https://sznacasigprod.service.signalr.net"
+# Sub-Zero's live-update service runs on Azure SignalR Service, whose hosts are
+# `<name>.service.signalr.net`. negotiateUser names the one to use.
+SIGNALR_DOMAIN = "service.signalr.net"
 SEPARATOR = "\x1e"
 PING_INTERVAL = 15
 # Seconds a new notification connection has to open and answer the handshake.
@@ -58,6 +60,9 @@ SIGNALR_RETRY_MAX = 600
 # client disconnects, so the wait doesn't grow: from this many seconds up to double.
 CONNECTION_LIMIT_TEXT = "Connection count reaches limit"
 CONNECTION_LIMIT_RETRY = 120
+# Seconds after renewing the token during which a refused request doesn't renew it
+# again, as orienw/ha-subzero 0.9.2 does. Each refused request renewed it before.
+REFUSED_RENEWAL_INTERVAL = 60
 # The most JSON string layers a value may be wrapped in. Sub-Zero's notifications wrap
 # each value in one, so this leaves room for more without decoding a string endlessly.
 MAX_STRING_LAYERS = 8
@@ -80,16 +85,20 @@ def notification_lifetime(token: str) -> float:
     return 3000
 
 
-class Forbidden(InvalidAuth):
-    """HTTP 403, which a fresh token may not fix."""
-
-
 class ApiError(Exception):
     """The cloud service or appliance could not complete a request."""
 
     def __init__(self, message, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+class Refused(ApiError):
+    """HTTP 401 or 403 to a request made with the account's token.
+
+    A renewed token may fix it. If one doesn't, signing in again couldn't either, since
+    that gives the same kind of token, so it is only this request's error.
+    """
 
 
 class RateLimited(ApiError):
@@ -136,9 +145,27 @@ def rate_limit_scope(url: URL) -> str:
     """
     if url.origin() == URL(API_BASE):
         return next((part for part in url.path.split("/") if part), "")
-    if url.origin() == URL(SIGNALR_ORIGIN):
+    if is_signalr_endpoint(url):
         return "signalr"
     return "sign-in"
+
+
+def is_signalr_endpoint(url: str | URL) -> bool:
+    """Whether `url` is on one of Azure SignalR Service's hosts, over HTTPS.
+
+    As orienw/ha-subzero 0.9.4 does, any `<name>.service.signalr.net` is accepted, so a
+    move to another instance of the service doesn't stop live updates.
+    """
+    url = URL(url)
+    name, _, domain = (url.raw_host or "").partition(".")
+    return (
+        url.scheme == "https"
+        and url.port == 443
+        and url.user is None
+        and url.password is None
+        and bool(name)
+        and domain == SIGNALR_DOMAIN
+    )
 
 
 def request_counts(log: Iterable[tuple[float, str, bool]], now: float) -> dict:
@@ -500,6 +527,8 @@ class SubZeroClient:
             self.tokens["expires_at"] = 0
         self.on_tokens = on_tokens
         self._refresh_lock = asyncio.Lock()
+        # When the token was last renewed, by time.monotonic().
+        self._renewed_at = -math.inf
         # Until when each API (rate_limit_scope) is held back by a 429, which request
         # it refused, and whether the SignalR service had no free connections.
         self._holds: dict[str, tuple[float, str, bool]] = {}
@@ -607,14 +636,15 @@ class SubZeroClient:
                     raise (ConnectionLimitReached if full else RateLimited)(delay, name)
                 if scope == "signalr":
                     self._signalr_refusals = 0
-                # The SignalR service's token comes from negotiateUser, which the next
-                # connection asks for again, so its refusal isn't one of the sign-in.
-                if response.status == 403 and not token_request and scope != "signalr":
-                    raise Forbidden("Sub-Zero requires a new sign-in.")
-                if (response.status == 401 and scope != "signalr") or (
-                    token_request and response.status in (400, 403)
-                ):
+                if token_request and response.status in (400, 401, 403):
                     raise InvalidAuth("Sub-Zero requires a new sign-in.")
+                # The SignalR service's token comes from negotiateUser, which the next
+                # connection asks for again, so its refusal is an ordinary error.
+                if response.status in (401, 403) and scope != "signalr":
+                    raise Refused(
+                        f"Sub-Zero refused the request (HTTP {response.status}).",
+                        status=response.status,
+                    )
                 if appliance_command and (200 <= response.status < 300 or response.status == 500):
                     body = (await response.text(errors="replace")).strip()
                     if response.status < 300 and body in ("", "OK", '"OK"'):
@@ -659,7 +689,11 @@ class SubZeroClient:
 
     async def refresh(self, *, rejected_token: str | None = None) -> None:
         async with self._refresh_lock:
-            if self.tokens["expires_at"] > time.time() + 300 and self._api_token != rejected_token:
+            if self.tokens["expires_at"] > time.time() + 300 and (
+                self._api_token != rejected_token
+                # A token renewed this recently that's refused won't do better renewed again.
+                or time.monotonic() - self._renewed_at < REFUSED_RENEWAL_INTERVAL
+            ):
                 return
             data = await self._json(
                 "POST",
@@ -677,6 +711,7 @@ class SubZeroClient:
             if updated["user_id"].lower() != self.tokens["user_id"].lower():
                 raise InvalidAuth("Sub-Zero refreshed a different account.")
             self.tokens = updated
+            self._renewed_at = time.monotonic()
             if self.on_tokens:
                 await self.on_tokens(dict(updated))
 
@@ -705,16 +740,17 @@ class SubZeroClient:
             return await self._json(
                 method, url, name=name, headers=headers, list_response=list_response, **kwargs
             )
-        except InvalidAuth:
+        except Refused:
+            # Retried once with a renewed token. Only a refused renewal needs a new
+            # sign-in; a refusal of a fresh token is this request's own error.
             await self.refresh(rejected_token=token)
+            if self._api_token == token:
+                raise
         headers["Authorization"] = "Bearer " + self._api_token
         headers["Userid"] = user_id or self.tokens["api_user_id"]
-        try:
-            return await self._json(
-                method, url, name=name, headers=headers, list_response=list_response, **kwargs
-            )
-        except Forbidden:
-            raise ApiError("Sub-Zero refused the request (HTTP 403).", status=403) from None
+        return await self._json(
+            method, url, name=name, headers=headers, list_response=list_response, **kwargs
+        )
 
     async def appliances(self) -> list[Appliance]:
         data = await self._request("GET", "/consumerapp/user/devices", name="appliance list")
@@ -1003,7 +1039,7 @@ class SubZeroClient:
         try:
             endpoint = URL(info["url"])
             access_token = info["accessToken"]
-            if endpoint.origin() != URL(SIGNALR_ORIGIN) or not isinstance(access_token, str):
+            if not is_signalr_endpoint(endpoint) or not isinstance(access_token, str):
                 raise ValueError
         except KeyError, TypeError, ValueError:
             raise ApiError("Sub-Zero returned an unexpected notification endpoint.") from None

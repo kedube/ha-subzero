@@ -1470,6 +1470,27 @@ async def test_reopened_channel_refreshes_unavailable_state(
     assert client.state.await_count == 2
 
 
+async def test_pushed_state_that_ends_an_outage_is_logged(hass, loaded, caplog):
+    """A status read that ends one logs Home Assistant's "Fetching … data recovered"."""
+    caplog.set_level(logging.INFO, logger="custom_components.subzero.coordinator")
+    _, client, updates, _, _ = loaded
+    recovered = (
+        "custom_components.subzero.coordinator",
+        logging.INFO,
+        "Kitchen is available again",
+    )
+    await updates.put(StateUpdate({"ref_door_ajar": True}, full=False))
+    await hass.async_block_till_done()
+    assert recovered not in caplog.record_tuples
+    await updates.put(("test-fridge", ApiError("Disconnected")))
+    await hass.async_block_till_done()
+    assert hass.states.get("binary_sensor.kitchen_refrigerator_door").state == "unavailable"
+    await updates.put(StateUpdate({**client.state.return_value, "ref_door_ajar": False}, full=True))
+    await hass.async_block_till_done()
+    assert hass.states.get("binary_sensor.kitchen_refrigerator_door").state == "off"
+    assert caplog.record_tuples.count(recovered) == 1
+
+
 async def test_failed_status_read_recovers_on_an_existing_push_connection(hass, loaded):
     entry, client, updates, _, _ = loaded
     coordinator = entry.runtime_data.coordinators["test-fridge"]

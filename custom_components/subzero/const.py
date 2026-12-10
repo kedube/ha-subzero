@@ -16,6 +16,11 @@ MAX_RECONNECT_DELAY = 900
 # reconnects. Every channel reopens with a snapshot of current state, so a quick
 # reconnect loses nothing.
 PUSH_LOSS_GRACE = 120
+# Alerts after which Active faults is read again, FAULT_REFRESH_DELAY seconds later,
+# besides its 30-minute schedule: each kind of service required, and a fault. As in
+# orienw/ha-subzero 0.9.4.
+FAULT_EVENT_CODES = frozenset({105, 217, 305, 400})
+FAULT_REFRESH_DELAY = 2
 # Seconds a connection must last before its loss is retried at once, like the app.
 STABLE_CONNECTION = 120
 MAX_EVENT_HISTORY = 256
