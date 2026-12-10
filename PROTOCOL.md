@@ -26,7 +26,7 @@ The real appliances behind most [O] statements are a Sub-Zero CL4850SID refriger
 
 ### Conventions
 
-- Secrets appear only by constant name: `SUBSCRIPTION_KEY` (`app_config.py`), `CLIENT_ID` (`auth.py`), and the Firebase configuration (`app_config.py: FIREBASE_CONFIG`). Never paste their values into issues, logs, or this document.
+- Secrets appear only by constant name: `SUBSCRIPTION_KEY` (`app_config.py`), `CLIENT_ID` (`auth.py`), and the Firebase configuration (`app_config.py: FIREBASE_CONFIG`, stored XOR-obfuscated so that code scanners don't flag the app's public Firebase key). Never paste their values into issues, logs, or this document.
 - IDs, serials, tokens, and times in examples are synthetic. Examples leave out network identifiers.
 - Property names are spelled as on the wire, including misspellings such as `auto_sensivity` and `decomissionDevice`.
 - Integration references describe the code as of this document's date, without line numbers.

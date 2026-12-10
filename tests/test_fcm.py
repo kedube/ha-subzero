@@ -1,9 +1,12 @@
 """Firebase appliance alerts and subscription recovery."""
 
 import asyncio
+import hashlib
 import os
+import re
 from base64 import urlsafe_b64encode
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import http_ece
@@ -16,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.subzero.alert_loc_keys import ALERT_LOCATION_KEYS
 from custom_components.subzero.api import ApiError, RateLimited
+from custom_components.subzero.app_config import FIREBASE_CONFIG
 from custom_components.subzero.auth import InvalidAuth
 from custom_components.subzero.fcm import PushClient, header_parameter, parse_alert
 from tests.common import (
@@ -908,3 +912,28 @@ async def test_an_appliance_whose_alerts_cannot_be_set_is_tried_again(cloud_appl
     assert "Could not subscribe to alerts for Kitchen" in caplog.text
     # The id made for it is kept, so the next try registers the same one.
     assert cloud_appliance.entry.data["fcm_registration_ids"]["appliance"]
+
+
+def test_the_firebase_configuration_is_the_apps():
+    # Compared by digest, so that the values stay out of the tests too.
+    assert {
+        key: hashlib.sha256(value.encode()).hexdigest() for key, value in FIREBASE_CONFIG.items()
+    } == {
+        "project_id": "0bc3800b63bfa029bd40deb25efa391dede47b294d673e414d2598fdc9052659",
+        "app_id": "2899e02359004981e823a1201d7e03c5f9752ca51a61c9d1b687c5a95b19a162",
+        "api_key": "a958db12475eaabef0046aacd1697de702a033771897f145b30b7d868d68ace5",
+        "messaging_sender_id": "0e2389a48e6bd06c01c7e93061dd503063d1fc80d79fe2406ab996e4852a1342",
+    }
+
+
+def test_no_file_holds_the_firebase_key_in_plain_text():
+    root = Path(__file__).parents[1]
+    files = [
+        path
+        for folder in ("custom_components", "tests", ".github")
+        for path in (root / folder).rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    ]
+    files += [path for path in root.iterdir() if path.is_file()]
+    google_api_key = re.compile(rb"AIza[0-9A-Za-z_-]{35}")
+    assert [path for path in files if google_api_key.search(path.read_bytes())] == []

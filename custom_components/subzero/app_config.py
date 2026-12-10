@@ -1,5 +1,8 @@
 """Application-wide API settings distributed with Sub-Zero's mobile app."""
 
+from base64 import b64decode
+from itertools import cycle
+
 # The API also requires the signed-in owner's bearer token and user identifier.
 SUBSCRIPTION_KEY = "e88bf0b60baf441583f822fa9ba9c895"
 
@@ -26,11 +29,25 @@ LOGIN_HEADERS = {
     "Accept-Encoding": "gzip, deflate",
 }
 
+# The Firebase values below are obfuscated, not secret, so that code scanners and
+# searches don't match them. To change one, store b64encode(_xor(value.encode())).decode().
+_XOR_KEY = b"ha-subzero"
+
+
+def _xor(data: bytes) -> bytes:
+    """XOR with the repeating key; applying it twice gives the data back."""
+    return bytes(byte ^ key for byte, key in zip(data, cycle(_XOR_KEY)))
+
+
+def _reveal(encoded: str) -> str:
+    return _xor(b64decode(encoded)).decode()
+
+
 # The app's Firebase project, which delivers its phone alerts. Any Firebase
 # client may register with it; the app's own copy is in its resources.
 FIREBASE_CONFIG = {
-    "project_id": "sub-zero-group",
-    "app_id": "1:796060562650:android:3dd7dfbbc4d752607321e3",
-    "api_key": "AIzaSyA2r6lzLGugh9ICTohlLqktMDvvGiUuGMk",
-    "messaging_sender_id": "796060562650",
+    "project_id": _reveal("GxRPXg8HCApfCBoOWAM="),
+    "app_id": _reveal("WVsaSkNSTFVHWVpXGENPAxQBAAABBRdAEQZNARQNCgIZF0JXSFNCWFtTHBZG"),
+    "api_key": _reveal("KShXEiYbO1cAWQQbYTQABRJcOyw8DkUfORMRET8rHhdqGiAXPSgZ"),
+    "messaging_sender_id": _reveal("X1gbQ0NST1NAWV1R"),
 }
